@@ -133,6 +133,87 @@ test("profiles support pointer reordering and preserve new items at the bottom",
   await expect(page.locator(".profile").last()).toHaveText("最底部配置");
 });
 
+test("profiles can be grouped, collapsed, moved across groups and persisted", async ({ page }) => {
+  await loaded(page);
+  for (const name of ["第二配置", "第三配置"]) {
+    await page.getByRole("button", { name: "新建配置" }).click();
+    await page.getByRole("textbox", { name: "配置名称" }).fill(name);
+    await page.keyboard.press("Enter");
+  }
+  const profiles = page.locator(".profile");
+  await profiles.nth(0).click();
+  await profiles.nth(1).click({ modifiers: ["Control"] });
+  await expect(page.getByRole("button", { name: "新建组" })).toBeEnabled();
+  await page.getByRole("button", { name: "新建组" }).click();
+  await page.getByRole("textbox", { name: "组名称" }).fill("主配置组");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".profile-group-header")).toHaveText(/主配置组/);
+  await expect(page.locator(".profile-group-list .profile")).toHaveText(["示例配置", "第二配置"]);
+  await page.locator(".profile-group-header").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "重命名组" }).click();
+  await page.getByRole("textbox", { name: "组名称" }).fill("重命名组");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".profile-group-header")).toHaveText(/重命名组/);
+  await page.locator(".profile-group-header").click();
+  await expect(page.locator(".profile-group-list .profile")).toHaveCount(0);
+  await page.locator(".profile-group-header").click();
+  const grouped = page.locator(".profile-group-list .profile").first();
+  const root = page.locator(".profile-ungrouped-drop .profile").first();
+  const from = await grouped.boundingBox(), to = await root.boundingBox();
+  await page.mouse.move(from!.x + 90, from!.y + from!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to!.x + 90, to!.y + to!.height / 2, { steps: 12 });
+  await page.mouse.up();
+  await expect(page.locator(".profile-group-list .profile")).toHaveCount(1);
+  const moved = page.locator(".profile-ungrouped-drop .profile").first();
+  const groupHeader = page.locator(".profile-group-header");
+  const movedBox = await moved.boundingBox(), headerBox = await groupHeader.boundingBox();
+  await page.mouse.move(movedBox!.x + 90, movedBox!.y + movedBox!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(headerBox!.x + 90, headerBox!.y + headerBox!.height / 2, { steps: 12 });
+  await page.mouse.up();
+  await expect(page.locator(".profile-group-list .profile")).toHaveCount(2);
+  await page.reload();
+  await expect(page.locator(".profile-group-header")).toHaveText(/重命名组/);
+  await expect(page.locator(".profile-group-list .profile")).toHaveCount(2);
+  await page.locator(".profile-group-header").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除组" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除组" }).click();
+  await expect(page.locator(".profile-group-header")).toHaveCount(0);
+  await expect(page.locator(".profile-ungrouped-drop .profile")).toHaveCount(3);
+});
+
+test("groups can be reordered independently", async ({ page }) => {
+  await loaded(page);
+  for (const name of ["第二配置", "第三配置", "第四配置"]) {
+    await page.getByRole("button", { name: "新建配置" }).click();
+    await page.getByRole("textbox", { name: "配置名称" }).fill(name);
+    await page.keyboard.press("Enter");
+  }
+  const profiles = page.locator(".profile-ungrouped-drop .profile");
+  await profiles.nth(0).click();
+  await profiles.nth(1).click({ modifiers: ["Control"] });
+  await page.getByRole("button", { name: "新建组" }).click();
+  await page.getByRole("textbox", { name: "组名称" }).fill("第一组");
+  await page.keyboard.press("Enter");
+  const remaining = page.locator(".profile-ungrouped-drop .profile");
+  await remaining.nth(0).click();
+  await remaining.nth(1).click({ modifiers: ["Control"] });
+  await page.getByRole("button", { name: "新建组" }).click();
+  await page.getByRole("textbox", { name: "组名称" }).fill("第二组");
+  await page.keyboard.press("Enter");
+  const groups = page.locator(".profile-group");
+  await expect(groups).toHaveCount(2);
+  const from = await groups.first().boundingBox(), to = await groups.last().boundingBox();
+  await page.mouse.move(from!.x + 90, from!.y + from!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to!.x + 90, to!.y + to!.height / 2, { steps: 12 });
+  await page.mouse.up();
+  await expect(page.locator(".profile-group-header")).toHaveText(["第二组2", "第一组2"]);
+  await page.reload();
+  await expect(page.locator(".profile-group-header")).toHaveText(["第二组2", "第一组2"]);
+});
+
 test("settings cancel and outside click discard drafts, apply saves", async ({ page }) => {
   await loaded(page);
   await page.getByRole("button", { name: "全局设置" }).click();

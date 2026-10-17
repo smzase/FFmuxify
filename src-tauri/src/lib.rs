@@ -111,6 +111,24 @@ fn normalize_profile_order(profiles: &Value, stored: Value) -> Vec<String> {
     for name in names { if seen.insert(name.clone()) { order.push(name); } }
     order
 }
+fn normalize_profile_groups(profiles: &Value, stored: Value, stored_order: Value) -> (Value, Vec<String>) {
+    let names = profiles.as_object().map(|items| items.keys().cloned().collect::<std::collections::HashSet<_>>()).unwrap_or_default();
+    let source = stored.as_object().cloned().unwrap_or_default();
+    let mut ids = stored_order.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    for id in source.keys() { if !ids.iter().any(|item| item == id) { ids.push(id.clone()); } }
+    let mut seen_ids = std::collections::HashSet::new();
+    ids.retain(|id| seen_ids.insert(id.clone()) && source.contains_key(id));
+    let mut used = std::collections::HashSet::new();
+    let mut groups = Map::new();
+    for id in &ids {
+        let raw = source.get(id).and_then(Value::as_object);
+        let name = raw.and_then(|value| value.get("name")).and_then(Value::as_str).filter(|value| !value.trim().is_empty()).unwrap_or("未命名组");
+        let collapsed = raw.and_then(|value| value.get("collapsed")).and_then(Value::as_bool).unwrap_or(false);
+        let members = raw.and_then(|value| value.get("profile_order")).and_then(Value::as_array).map(|items| items.iter().filter_map(Value::as_str).filter(|name| names.contains(*name) && used.insert((*name).to_string())).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
+        groups.insert(id.clone(), json!({"id": id, "name": name, "collapsed": collapsed, "profile_order": members}));
+    }
+    (Value::Object(groups), ids)
+}
 
 #[tauri::command]
 fn load_state() -> Value {
@@ -121,24 +139,30 @@ fn load_state() -> Value {
     let settings = merge_defaults(settings, read_json(&dir.join("app_settings.json"), json!({})));
     let profiles = normalize_profiles(read_json(&dir.join("profiles.json"), json!({})));
     let order = normalize_profile_order(&profiles, read_json(&dir.join("profile_order.json"), json!([])));
-    json!({"settings":settings,"profiles":profiles,"profile_order":order,"config_dir":dir.to_string_lossy()})
+    let (groups, group_order) = normalize_profile_groups(&profiles, read_json(&dir.join("profile_groups.json"), json!({})), read_json(&dir.join("profile_group_order.json"), json!([])));
+    json!({"settings":settings,"profiles":profiles,"profile_order":order,"profile_groups":groups,"profile_group_order":group_order,"config_dir":dir.to_string_lossy()})
 }
 
 #[tauri::command]
-fn save_state(settings: Value, profiles: Value, profile_order: Option<Vec<String>>) -> Result<Value, String> {
+fn save_state(settings: Value, profiles: Value, profile_order: Option<Vec<String>>, profile_groups: Option<Value>, profile_group_order: Option<Vec<String>>) -> Result<Value, String> {
     let dir = config_dir(&settings); fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stored_order = profile_order.map(|items| json!(items)).unwrap_or_else(|| read_json(&dir.join("profile_order.json"), json!([])));
     let order = normalize_profile_order(&profiles, stored_order);
+    let stored_groups = profile_groups.unwrap_or_else(|| read_json(&dir.join("profile_groups.json"), json!({})));
+    let stored_group_order = profile_group_order.map(|items| json!(items)).unwrap_or_else(|| read_json(&dir.join("profile_group_order.json"), json!([])));
+    let (groups, group_order) = normalize_profile_groups(&profiles, stored_groups, stored_group_order);
     fs::write(dir.join("app_settings.json"), serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     fs::write(dir.join("profiles.json"), serde_json::to_string_pretty(&profiles).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     fs::write(dir.join("profile_order.json"), serde_json::to_string_pretty(&order).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    fs::write(dir.join("profile_groups.json"), serde_json::to_string_pretty(&groups).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    fs::write(dir.join("profile_group_order.json"), serde_json::to_string_pretty(&group_order).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     // Keep the startup locator in the legacy default directory when storage moves.
     let initial = startup_dir();
     if initial != dir {
         fs::create_dir_all(&initial).map_err(|e| e.to_string())?;
         fs::write(initial.join("app_settings.json"), serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     }
-    Ok(json!({"settings":settings,"profiles":profiles,"profile_order":order,"config_dir":dir.to_string_lossy()}))
+    Ok(json!({"settings":settings,"profiles":profiles,"profile_order":order,"profile_groups":groups,"profile_group_order":group_order,"config_dir":dir.to_string_lossy()}))
 }
 
 #[tauri::command]
@@ -422,8 +446,26 @@ fn restore_main_window(app: &AppHandle) {
 }
 
 #[tauri::command]
-async fn finish_close(app: AppHandle, window: tauri::WebviewWindow, exit: bool) -> Result<(), String> {
-    let mut saved = load_state();
+async fn finish_close(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    exit: bool,
+    settings: Option<Value>,
+    profiles: Option<Value>,
+    profile_order: Option<Vec<String>>,
+    profile_groups: Option<Value>,
+    profile_group_order: Option<Vec<String>>,
+) -> Result<(), String> {
+    let mut saved = match (settings, profiles) {
+        (Some(settings), Some(profiles)) => json!({
+            "settings": settings,
+            "profiles": profiles,
+            "profile_order": profile_order.unwrap_or_default(),
+            "profile_groups": profile_groups.unwrap_or_else(|| json!({})),
+            "profile_group_order": profile_group_order.unwrap_or_default(),
+        }),
+        _ => load_state(),
+    };
     let maximized = window.is_maximized().unwrap_or(false);
     saved["settings"]["window_maximized"] = json!(maximized);
     if !maximized && !window.is_minimized().unwrap_or(false) {
@@ -434,7 +476,8 @@ async fn finish_close(app: AppHandle, window: tauri::WebviewWindow, exit: bool) 
         }
     }
     let order = saved["profile_order"].as_array().map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
-    save_state(saved["settings"].clone(), saved["profiles"].clone(), order)?;
+    let group_order = saved["profile_group_order"].as_array().map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
+    save_state(saved["settings"].clone(), saved["profiles"].clone(), order, Some(saved["profile_groups"].clone()), group_order)?;
     if exit {
         if ENCODE_RUNNER.running.load(Ordering::SeqCst) || MUX_RUNNER.running.load(Ordering::SeqCst) {
             stop_runner(&ENCODE_RUNNER);
@@ -586,6 +629,20 @@ mod tests {
         assert_eq!(profile["last_ep_no_sub"], "07");
         assert_eq!(profile["mux_suffix_enabled"], false);
         assert_eq!(profile["param_matrix_with_sub"]["NVENC"]["AV1"]["crf"], "-cq 20");
+    }
+
+    #[test]
+    fn normalizes_profile_groups_without_duplicate_members() {
+        let profiles = json!({"A": {}, "B": {}, "C": {}});
+        let stored = json!({
+            "g1": {"id": "g1", "name": "主组", "collapsed": true, "profile_order": ["A", "B"]},
+            "g2": {"id": "g2", "name": "次组", "profile_order": ["B", "C", "missing"]}
+        });
+        let (groups, order) = normalize_profile_groups(&profiles, stored, json!(["g2", "g1", "missing-group"]));
+        assert_eq!(order, ["g2", "g1"]);
+        assert_eq!(groups["g2"]["profile_order"], json!(["B", "C"]));
+        assert_eq!(groups["g1"]["profile_order"], json!(["A"]));
+        assert_eq!(groups["g1"]["collapsed"], true);
     }
 
     #[test]

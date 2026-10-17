@@ -8,21 +8,22 @@ import { Input } from "./ui/input";
 import { FontPicker } from "./font-picker";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, useDialogMotion } from "./ui/dialog";
 
-export function NameDialog({ target, names, close, submit }: { target: string | null; names: string[]; close: () => void; submit: (name: string) => void }) {
+export function NameDialog({ target, kind = "profile", initialName, names, close, submit }: { target: string | null; kind?: "profile" | "group"; initialName?: string; names: string[]; close: () => void; submit: (name: string) => void }) {
   const { open, dismiss } = useDialogMotion(close);
-  const [name, setName] = useState(target ?? "");
+  const [name, setName] = useState(initialName ?? target ?? "");
   const [error, setError] = useState("");
+  const group = kind === "group";
   return <Dialog open={open} onOpenChange={value => !value && dismiss()}><DialogContent className="name-dialog">
-    <DialogTitle>{target === null ? "新建配置" : "重命名配置"}</DialogTitle>
-    <DialogDescription>请输入配置名称。</DialogDescription>
+    <DialogTitle>{target === null ? (group ? "新建组" : "新建配置") : (group ? "重命名组" : "重命名配置")}</DialogTitle>
+    <DialogDescription>{group ? "为选中的配置输入组名称。" : "请输入配置名称。"}</DialogDescription>
     <form onSubmit={event => {
       event.preventDefault();
       const next = name.trim();
-      if (!next) return setError("请输入配置名称");
-      if (next !== target && names.includes(next)) return setError("该配置名称已存在");
+      if (!next) return setError(group ? "请输入组名称" : "请输入配置名称");
+      if (next !== (initialName ?? target) && names.includes(next)) return setError(group ? "该组名称已存在" : "该配置名称已存在");
       dismiss(() => submit(next));
     }}>
-      <Input autoFocus aria-label="配置名称" value={name} onChange={event => { setName(event.target.value); setError(""); }} aria-invalid={!!error} />
+      <Input autoFocus aria-label={group ? "组名称" : "配置名称"} value={name} onChange={event => { setName(event.target.value); setError(""); }} aria-invalid={!!error} />
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="dialog-actions"><Button type="button" variant="outline" onClick={() => dismiss()}>取消</Button><Button type="submit">{target === null ? "创建" : "确定"}</Button></div>
     </form>

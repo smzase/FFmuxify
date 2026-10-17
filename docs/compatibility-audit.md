@@ -8,7 +8,7 @@ Reference: `auto_encode_fluent.py` and the original encode/mux screenshots suppl
 | --- | --- | --- |
 | Window | Profile panel stays in place; queue and log use remaining height | Fixed viewport shell; 1100 × 800 logical minimum window; only long profile lists, queues, logs, and settings contents scroll |
 | Sidebar | Workflow switch, new profile, profile list, theme and settings | Same order; no branding block, extra page heading, or save controls |
-| Profiles | Immediate edits; right-click rename/delete | Serialized automatic writes; pointer/keyboard sorting with a persisted order; new profiles append at the bottom; Radix context menu and shadcn-style dialogs with name validation |
+| Profiles | Immediate edits; right-click rename/delete | Serialized automatic writes; pointer/keyboard sorting with a persisted order; Ctrl/Shift multi-select can create named groups at the first selected profile's position; groups can be independently reordered, collapsed, renamed, deleted, and accept pointer/keyboard profile moves across the root and other groups; new profiles append at the bottom; Radix context menus and shadcn-style dialogs with name validation |
 | Dialogs | Batch popup dismisses outside | Name, batch, settings and confirmation dialogs dismiss outside or on Escape; focus stays inside and returns on close |
 | Settings | Apply/OK commits; Cancel discards pending changes | Local draft; Apply keeps dialog open, OK saves and closes, Cancel/outside/Escape discard unapplied edits |
 | Encode form | Source folder, subtitles folder, output folder, source template, SC/TC rows | Same field order; independent subtitle/no-subtitle folders, matrices, episodes, and suffix values |
@@ -53,6 +53,8 @@ Solid pink primary controls use white text and icons in both themes, including c
 - The main window starts hidden while its geometry, theme, and React interface initialize. The frontend signals readiness after rendering (with a timer fallback for hidden WebView2 animation frames); only then is the window shown/maximized. Readiness is idempotent, tray/second-instance activation waits for readiness, and a configuration load failure displays a persistent retry screen.
 - A custom configuration location remains discoverable after restarting.
 - Profile order is stored separately from the JSON object map so sorting survives Windows restarts and profile names remain compatible with the original profile file shape.
+- Profile groups, group order, and member order are stored separately from `profiles.json`; legacy profiles without group files load as a flat list, group creation uses the first selected profile as its ordering anchor, and removing a group returns its members to the ungrouped list.
+- Desktop autosave and close snapshots explicitly map legacy snake_case JSON fields to Tauri's camelCase command arguments (`profileOrder`, `profileGroups`, `profileGroupOrder`). Passing the JSON keys directly silently omitted these optional Rust arguments, losing groups and restoring the old order despite successful browser-preview tests.
 
 ## Deliberately preserved source semantics
 
@@ -67,6 +69,8 @@ The rewrite honors both subtitle default-track controls. The Python TC command c
 - `cargo test --manifest-path src-tauri/Cargo.toml`: wildcard matching, command generation, migration, and streaming output tests.
 - `node tests/native-smoke.mjs`: built EXE, real FFmpeg with generated media, native theme API, automatic saving and episode progression. It requires FFmpeg on PATH and uses a unique `.qa/native-*` directory.
 - `node tests/native-startup.mjs`: built EXE with isolated light/dark settings, saved maximization, idempotent readiness, and second-instance activation. It refuses to run while another FFmuxify instance is open and writes screenshots under `.qa/startup-*`.
+- `tests/persistence.spec.ts`: desktop IPC contract regression for autosave and the actual frontend close-requested handler, including non-alphabetical profile order, group membership and collapse state after reload.
+- `node tests/native-groups.mjs`: built EXE with isolated `FFMUXIFY_CONFIG_DIR`; reorders profiles and creates a group through the UI, verifies JSON files before/after closing via the frontend handler, then restarts the process and verifies the restored sidebar. Refuses to run alongside a user's instance. Passed on 2026-10-17 with the corrected IPC argument mapping.
 - Font selection uses a cached Windows DirectWrite family list loaded on a blocking worker. The settings popover searches family and localized aliases and virtualizes its rows, so a large installed-font collection does not create thousands of DOM nodes at once.
 - `node tests/native-fonts.mjs`: isolated Windows font enumeration, duplicate filtering, cached reads, selection, persistence across EXE restart, and Chinese alias search. It refuses to run while another FFmuxify instance is open. UI tests separately exercise 20,000 simulated font families.
 - `npm run tauri:build`: release EXE and NSIS package.
