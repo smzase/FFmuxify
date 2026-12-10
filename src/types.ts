@@ -4,7 +4,7 @@ export type Hardware = typeof HARDWARE[number];
 export type Codec = typeof CODECS[number];
 export type TaskType = "NO_SUB" | "SC" | "TC";
 
-export interface ParamSet { crf: string; pass1: string; pass2: string; enable_2pass: boolean }
+export interface ParamSet { filter: string; crf: string; pass1: string; pass2: string; enable_2pass: boolean }
 export type ParamMatrix = Record<string, Record<string, ParamSet>>;
 export interface Profile {
   has_subtitle_mode: boolean;
@@ -22,7 +22,7 @@ export interface Profile {
   suffix_enabled_with_sub: boolean; suffix_enabled_no_sub: boolean; suffix_with_sub: string; suffix_no_sub: string;
   [key: string]: unknown;
 }
-export interface Settings { base_path: string; use_sub_folder: boolean; folder_name: string; theme_mode: "light" | "dark"; font_family: string; use_native_font_rendering: boolean; param_height_crf: number; param_height_two_pass: number; mkvmerge_path: string; assfontsubset_path: string; auto_ep_encode: boolean; auto_ep_mux: boolean; ep_not_shared: boolean; close_behavior: "tray" | "exit"; last_workflow: "encode" | "mux"; default_params_matrix: ParamMatrix; }
+export interface Settings { base_path: string; use_sub_folder: boolean; folder_name: string; theme_mode: "light" | "dark"; font_family: string; use_native_font_rendering: boolean; param_height_filter: number; param_height_crf: number; param_height_two_pass: number; mkvmerge_path: string; assfontsubset_path: string; auto_ep_encode: boolean; auto_ep_mux: boolean; ep_not_shared: boolean; close_behavior: "tray" | "exit"; last_workflow: "encode" | "mux"; default_params_matrix: ParamMatrix; }
 export interface SystemFont { family: string; display_name: string; aliases: string[] }
 export interface ProfileGroup { id: string; name: string; collapsed: boolean; profile_order: string[] }
 export interface AppState {

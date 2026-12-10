@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { defaultSettings, newProfile } from "./state";
-import type { AppState, Profile, ProfileGroup, Settings, SystemFont } from "./types";
+import { defaultSettings, emptyParams, newProfile } from "./state";
+import { CODECS, HARDWARE, type AppState, type ParamMatrix, type Profile, type ProfileGroup, type Settings, type SystemFont } from "./types";
 
 export const isDesktop = () => "__TAURI_INTERNALS__" in window;
 const previewKey = "ffmuxify-preview";
@@ -20,8 +20,17 @@ function stateCommandArgs(state: PersistedState) {
     profileGroupOrder: state.profile_group_order,
   };
 }
+function normalizeMatrix(matrix?: Partial<ParamMatrix>): ParamMatrix {
+  return Object.fromEntries(HARDWARE.map(hardware => [hardware, Object.fromEntries(CODECS.map(codec => [codec, { ...emptyParams(), ...(matrix?.[hardware]?.[codec] ?? {}) }]))]));
+}
 function normalizeProfileOrder(state: Omit<AppState, "profile_order" | "profile_groups" | "profile_group_order"> & Partial<Pick<AppState, "profile_order" | "profile_groups" | "profile_group_order">>): AppState {
-  const names = Object.keys(state.profiles ?? {});
+  const profiles = Object.fromEntries(Object.entries(state.profiles ?? {}).map(([name, profile]) => [name, {
+    ...profile,
+    param_matrix_with_sub: normalizeMatrix(profile.param_matrix_with_sub),
+    param_matrix_no_sub: normalizeMatrix(profile.param_matrix_no_sub),
+  }])) as Record<string, Profile>;
+  const settings: Settings = { ...defaultSettings(), ...state.settings, default_params_matrix: normalizeMatrix(state.settings?.default_params_matrix) };
+  const names = Object.keys(profiles);
   const seen = new Set<string>();
   const order = [...(Array.isArray(state.profile_order) ? state.profile_order : []), ...names]
     .filter(name => names.includes(name) && !seen.has(name) && seen.add(name));
@@ -44,7 +53,7 @@ function normalizeProfileOrder(state: Omit<AppState, "profile_order" | "profile_
   }
   // A profile can only have one owner. Keep the persisted flat order stable;
   // group member order is represented by each group's profile_order array.
-  return { ...state, profile_order: order, profile_groups: groups, profile_group_order: Object.keys(groups) } as AppState;
+  return { ...state, settings, profiles, profile_order: order, profile_groups: groups, profile_group_order: Object.keys(groups) } as AppState;
 }
 export const api = {
   loadState: async (): Promise<AppState> => {

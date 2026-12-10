@@ -55,6 +55,7 @@ test("light and dark layouts match the original panel structure", async ({ page 
   await expect(page.locator("html")).toHaveCSS("color-scheme", "dark");
   await expect(page.locator("body")).toHaveCSS("background-color", "rgb(25, 26, 27)");
   await expect(page.locator(".profile-list")).toHaveCSS("scrollbar-color", "rgb(83, 84, 91) rgba(0, 0, 0, 0)");
+  await page.screenshot({ path: info.outputPath("encode-dark.png"), animations: "disabled" });
   await page.getByRole("radio", { name: "封装", exact: true }).click();
   await noOverflow(page);
   await page.screenshot({ path: info.outputPath("mux-dark.png"), animations: "disabled" });
@@ -67,18 +68,48 @@ test("light and dark layouts match the original panel structure", async ({ page 
 test("edits save immediately and hidden parameters keep their values", async ({ page }) => {
   await loaded(page);
   await page.getByLabel("源视频目录", { exact: true }).fill("D:\\视频\\Source");
+  await page.getByLabel("视频滤镜", { exact: true }).fill("setparams=color_primaries=bt709,ass='<sub>'");
   await page.getByLabel("CRF / 单次参数", { exact: true }).fill("-c:v libx264 -crf 19");
   await page.getByLabel("启用 2-Pass Mode", { exact: true }).check();
+  await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("setparams=color_primaries=bt709,ass='<sub>'");
   await page.getByLabel("Pass 1 参数", { exact: true }).fill("-b:v 4M -f null NUL");
+  await page.getByRole("radio", { name: "X265", exact: true }).click();
+  await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("");
+  await page.getByLabel("视频滤镜", { exact: true }).fill("scale=1920:1080,ass='<sub>'");
+  await page.getByRole("radio", { name: "X264", exact: true }).click();
   await page.reload();
   await expect(page.getByLabel("源视频目录", { exact: true })).toHaveValue("D:\\视频\\Source");
+  await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("setparams=color_primaries=bt709,ass='<sub>'");
   await expect(page.getByLabel("Pass 1 参数", { exact: true })).toHaveValue("-b:v 4M -f null NUL");
   await page.getByLabel("启用 2-Pass Mode", { exact: true }).uncheck();
   await expect(page.getByLabel("CRF / 单次参数", { exact: true })).toHaveValue("-c:v libx264 -crf 19");
   await page.getByRole("radio", { name: "无字幕", exact: true }).click();
   await expect(page.getByLabel("源视频目录", { exact: true })).toHaveValue("");
+  await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("");
+  await page.getByLabel("视频滤镜", { exact: true }).fill("scale=1280:-2");
   await page.getByRole("radio", { name: "有字幕", exact: true }).click();
   await expect(page.getByLabel("源视频目录", { exact: true })).toHaveValue("D:\\视频\\Source");
+  await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("setparams=color_primaries=bt709,ass='<sub>'");
+  await page.getByRole("radio", { name: "无字幕", exact: true }).click();
+  await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("scale=1280:-2");
+});
+
+test("default filter in settings populates new profiles and respects draft cancel", async ({ page }) => {
+  await loaded(page);
+  await page.getByRole("button", { name: "全局设置" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "CPU 默认参数" }).click();
+  await dialog.getByLabel("视频滤镜", { exact: true }).fill("discard-filter");
+  await dialog.getByRole("button", { name: "取消", exact: true }).click();
+  await page.getByRole("button", { name: "全局设置" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "CPU 默认参数" }).click();
+  await expect(page.getByRole("dialog").getByLabel("视频滤镜", { exact: true })).toHaveValue("");
+  await page.getByRole("dialog").getByLabel("视频滤镜", { exact: true }).fill("setparams=color_primaries=bt709,ass='<sub>'");
+  await page.getByRole("dialog").getByRole("button", { name: "确定", exact: true }).click();
+  await page.getByRole("button", { name: "新建配置" }).click();
+  await page.getByRole("textbox", { name: "配置名称" }).fill("带默认滤镜");
+  await page.keyboard.press("Enter");
+  await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("setparams=color_primaries=bt709,ass='<sub>'");
 });
 
 test("profile dialog supports outside close, validation, enter and context actions", async ({ page }) => {
@@ -421,6 +452,14 @@ test("text fields have working edit menus and undo preserves controlled state", 
 
 test("parameter heights can be resized and persist immediately", async ({ page }) => {
   await loaded(page);
+  const filter = page.getByLabel("视频滤镜", { exact: true });
+  const filterInitial = await filter.boundingBox();
+  await page.mouse.move(filterInitial!.x + filterInitial!.width - 4, filterInitial!.y + filterInitial!.height - 4);
+  await page.mouse.down();
+  await page.mouse.move(filterInitial!.x + filterInitial!.width - 4, filterInitial!.y + filterInitial!.height + 40, { steps: 5 });
+  await page.mouse.up();
+  await expect.poll(async () => (await filter.boundingBox())!.height).toBeGreaterThan(filterInitial!.height + 25);
+  const filterResized = (await filter.boundingBox())!.height;
   const crf = page.getByLabel("CRF / 单次参数", { exact: true });
   const initial = await crf.boundingBox();
   await page.mouse.move(initial!.x + initial!.width - 4, initial!.y + initial!.height - 4);
@@ -430,6 +469,7 @@ test("parameter heights can be resized and persist immediately", async ({ page }
   await expect.poll(async () => (await crf.boundingBox())!.height).toBeGreaterThan(initial!.height + 20);
   const resized = (await crf.boundingBox())!.height;
   await page.reload();
+  await expect.poll(async () => (await page.getByLabel("视频滤镜", { exact: true }).boundingBox())!.height).toBeCloseTo(filterResized, 0);
   await expect.poll(async () => (await page.getByLabel("CRF / 单次参数", { exact: true }).boundingBox())!.height).toBeCloseTo(resized, 0);
   await expect(page.getByLabel("集数", { exact: true }).first()).toHaveAttribute("autocomplete", "new-password");
   await expect(page.getByLabel("集数", { exact: true }).first()).toHaveAttribute("name", "episode-with_sub");
@@ -447,6 +487,100 @@ test("parameter heights can be resized and persist immediately", async ({ page }
   await page.reload();
   await page.getByLabel("启用 2-Pass Mode", { exact: true }).check();
   await expect.poll(async () => (await page.getByLabel("Pass 1 参数", { exact: true }).boundingBox())!.height).toBeCloseTo(passResized, 0);
+});
+
+test("sidebar scrolls cleanly without overlap when groups expand", async ({ page }, info) => {
+  const ungrouped = Array.from({ length: 12 }, (_, i) => `未分组配置-${i + 1}`);
+  const groupA = Array.from({ length: 8 }, (_, i) => `组A配置-${i + 1}`);
+  const groupB = ["组B配置-1", "组B配置-2"];
+  const all = [...ungrouped, ...groupA, ...groupB];
+  await page.addInitScript(seed => {
+    localStorage.setItem("ffmuxify-preview", JSON.stringify(seed));
+  }, {
+    settings: defaultSettings(),
+    profiles: Object.fromEntries(all.map(name => [name, newProfile()])),
+    profile_order: all,
+    profile_groups: {
+      "g-a": { id: "g-a", name: "杂", collapsed: false, profile_order: groupA },
+      "g-b": { id: "g-b", name: "不用", collapsed: true, profile_order: groupB },
+    },
+    profile_group_order: ["g-a", "g-b"],
+    config_dir: "Browser preview",
+  });
+  await page.setViewportSize({ width: 1100, height: 770 });
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "未分组配置-1", exact: true })).toBeVisible();
+  const scrollMetrics = await page.locator(".profile-list").evaluate(node => ({
+    scrollHeight: node.scrollHeight,
+    clientHeight: node.clientHeight,
+  }));
+  expect(scrollMetrics.scrollHeight).toBeGreaterThan(scrollMetrics.clientHeight + 100);
+  const lastUngroupedBox = await page.locator(".profile-ungrouped-drop .profile").last().boundingBox();
+  const firstGroupHeaderBox = await page.locator(".profile-group-header").first().boundingBox();
+  expect(lastUngroupedBox!.y + lastUngroupedBox!.height).toBeLessThanOrEqual(firstGroupHeaderBox!.y + 1);
+  await page.screenshot({ path: info.outputPath("sidebar-expanded-scroll.png"), animations: "disabled" });
+});
+
+test("dragging profiles works across expanded, collapsed, empty ungrouped zones and Escape cancels", async ({ page }) => {
+  await page.addInitScript(seed => {
+    localStorage.setItem("ffmuxify-preview", JSON.stringify(seed));
+  }, {
+    settings: defaultSettings(),
+    profiles: Object.fromEntries(["未分组A", "组1甲", "组1乙", "组2丙", "组2丁"].map(name => [name, newProfile()])),
+    profile_order: ["未分组A", "组1甲", "组1乙", "组2丙", "组2丁"],
+    profile_groups: {
+      g1: { id: "g1", name: "展开组", collapsed: false, profile_order: ["组1甲", "组1乙"] },
+      g2: { id: "g2", name: "折叠组", collapsed: true, profile_order: ["组2丙", "组2丁"] },
+    },
+    profile_group_order: ["g1", "g2"],
+    config_dir: "Browser preview",
+  });
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "未分组A", exact: true })).toBeVisible();
+
+  // Drag ungrouped profile into collapsed group header
+  const ungroupedA = await page.getByRole("button", { name: "未分组A", exact: true }).boundingBox();
+  const collapsedHeader = await page.getByRole("button", { name: "折叠组", exact: true }).boundingBox();
+  await page.mouse.move(ungroupedA!.x + 80, ungroupedA!.y + ungroupedA!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(collapsedHeader!.x + 80, collapsedHeader!.y + collapsedHeader!.height / 2, { steps: 14 });
+  await expect(page.locator(".profile-drag-overlay")).toBeVisible();
+  await page.mouse.up();
+  await expect(page.locator(".profile-ungrouped-drop .profile")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "折叠组", exact: true })).toHaveText("折叠组3");
+
+  // Drag a profile out of expanded group into the empty ungrouped drop zone
+  const memberBox = await page.getByRole("button", { name: "组1甲", exact: true }).boundingBox();
+  const dropZoneBox = await page.locator(".profile-ungrouped-drop").boundingBox();
+  await page.mouse.move(memberBox!.x + 80, memberBox!.y + memberBox!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(memberBox!.x + 80, memberBox!.y + memberBox!.height / 2 - 12, { steps: 4 });
+  await expect(page.getByText("拖到此处移出分组")).toBeVisible();
+  await page.mouse.move(dropZoneBox!.x + 80, dropZoneBox!.y + 12, { steps: 12 });
+  await page.mouse.up();
+  await expect(page.locator(".profile-ungrouped-drop .profile")).toHaveText(["组1甲"]);
+  await expect(page.locator(".profile-group-list .profile")).toHaveText(["组1乙"]);
+
+  // Drag profile into expanded group, then press Escape to cancel cleanly
+  const outBox = await page.getByRole("button", { name: "组1甲", exact: true }).boundingBox();
+  const targetMemberBox = await page.getByRole("button", { name: "组1乙", exact: true }).boundingBox();
+  await page.mouse.move(outBox!.x + 80, outBox!.y + outBox!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(targetMemberBox!.x + 80, targetMemberBox!.y + targetMemberBox!.height / 2, { steps: 14 });
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await expect(page.locator(".profile-ungrouped-drop .profile")).toHaveText(["组1甲"]);
+  await expect(page.locator(".profile-group-list .profile")).toHaveText(["组1乙"]);
+
+  // Reorder two expanded groups cleanly
+  await page.getByRole("button", { name: "折叠组", exact: true }).click();
+  const g1Header = await page.getByRole("button", { name: "展开组", exact: true }).boundingBox();
+  const g2Header = await page.getByRole("button", { name: "折叠组", exact: true }).boundingBox();
+  await page.mouse.move(g1Header!.x + 80, g1Header!.y + g1Header!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(g2Header!.x + 80, g2Header!.y + g2Header!.height / 2, { steps: 16 });
+  await page.mouse.up();
+  await expect(page.locator(".profile-group-header")).toHaveText(["折叠组3", "展开组1"]);
 });
 
 test("settings keep their height and dialogs animate with compact parameter fields", async ({ page }, info) => {

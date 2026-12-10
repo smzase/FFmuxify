@@ -30,7 +30,7 @@ export function QueuePanel({ queues, reorder, remove, clear, controls }: {
 }
 
 function SortableTask({ task, remove }: { task: QueueTask; remove: (id: string) => void }) {
-  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({ id: task.id, disabled: task.status === "running", transition: { duration: 200, easing: "ease" } });
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({ id: task.id, disabled: task.status === "running", transition: { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)" } });
   return <ContextMenu><ContextMenuTrigger asChild>
       <div ref={setNodeRef} className={"queue-item " + task.status + " pass-" + task.pass + (isDragging ? " dragging" : "")} style={{ transform: CSS.Transform.toString(transform), transition }} onPointerDown={event => listeners?.onPointerDown?.(event)}>
         <div className="queue-main"><button ref={setActivatorNodeRef} {...attributes} {...listeners} className="queue-grip text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring" aria-label={"调整任务位置 " + task.description} disabled={task.status === "running"}><GripVertical size={15} /></button><span className="queue-status" /><span>{task.description}</span></div>

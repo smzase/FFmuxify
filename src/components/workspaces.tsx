@@ -6,8 +6,8 @@ import { Check, Field, Parameters, Segmented } from "./fields";
 import { CODECS, HARDWARE, type Codec, type Hardware, type Profile, type QueueTask, type TaskType } from "../types";
 import { emptyParams } from "../state";
 
-type ParamHeightKey = "param_height_crf" | "param_height_two_pass";
-type WorkspaceProps = { profile: Profile; update: (patch: Partial<Profile>) => void; browse: (key: keyof Profile, file?: boolean) => void; paramHeights: { crf: number; twoPass: number }; onParamHeightChange: (key: ParamHeightKey, height: number) => void };
+type ParamHeightKey = "param_height_filter" | "param_height_crf" | "param_height_two_pass";
+type WorkspaceProps = { profile: Profile; update: (patch: Partial<Profile>) => void; browse: (key: keyof Profile, file?: boolean) => void; paramHeights: { filter: number; crf: number; twoPass: number }; onParamHeightChange: (key: ParamHeightKey, height: number) => void };
 
 export function EncodeWorkspace({ profile: p, update, browse, paramHeights, onParamHeightChange, add, batch }: WorkspaceProps & {
   add: (kind: TaskType | "BOTH", ep: string, suffix: string) => void; batch: () => void;
@@ -39,7 +39,7 @@ export function EncodeWorkspace({ profile: p, update, browse, paramHeights, onPa
         <Segmented label="编码器" items={CODECS} value={codec} onChange={value => update({ ["selected_codec_" + mode]: value })} />
         <span className="grow" /><Check label="启用 2-Pass Mode" checked={param.enable_2pass} onChange={value => setParam({ enable_2pass: value })} />
       </div>
-      <Parameters value={param} height={param.enable_2pass ? paramHeights.twoPass : paramHeights.crf} onHeightChange={height => onParamHeightChange(param.enable_2pass ? "param_height_two_pass" : "param_height_crf", height)} onChange={setParam} />
+      <Parameters value={param} height={param.enable_2pass ? paramHeights.twoPass : paramHeights.crf} onHeightChange={height => onParamHeightChange(param.enable_2pass ? "param_height_two_pass" : "param_height_crf", height)} filterHeight={paramHeights.filter} onFilterHeightChange={height => onParamHeightChange("param_height_filter", height)} onChange={setParam} filterPlaceholder={p.has_subtitle_mode ? "留空默认 subtitles='<sub>'，示例：setparams=...,ass='<sub>'" : "留空不启用，示例：scale=1920:1080 或 -vf \"...\""} />
     </CardContent></Card>
     <Card><CardContent className="encode-controls">
         <Field label="集数" className="episode-field" name={`episode-${mode}`} autoComplete="new-password" value={p[episodeKey]} onChange={value => update({ [episodeKey]: value })} />

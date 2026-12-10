@@ -30,11 +30,28 @@ struct StartupWindow {
 const HARDWARE: [&str; 4] = ["CPU", "QSV", "NVENC", "VCN"];
 const CODECS: [&str; 4] = ["X264", "X265", "X266", "AV1"];
 
-fn empty_params() -> Value { json!({"crf":"","pass1":"","pass2":"","enable_2pass":false}) }
+fn empty_params() -> Value { json!({"filter":"","crf":"","pass1":"","pass2":"","enable_2pass":false}) }
 fn default_matrix() -> Value {
     let mut outer = Map::new();
     for hw in HARDWARE { let mut inner = Map::new(); for codec in CODECS { inner.insert(codec.to_string(), empty_params()); } outer.insert(hw.to_string(), Value::Object(inner)); }
     Value::Object(outer)
+}
+fn normalize_matrix(matrix: &mut Value) {
+    let defaults = default_matrix();
+    if !matrix.is_object() { *matrix = defaults.clone(); }
+    for hw in HARDWARE {
+        if !matrix.get(hw).map(Value::is_object).unwrap_or(false) { matrix[hw] = defaults[hw].clone(); }
+        for codec in CODECS {
+            if !matrix[hw].get(codec).map(Value::is_object).unwrap_or(false) { matrix[hw][codec] = defaults[hw][codec].clone(); }
+            if let Some(cell) = matrix[hw][codec].as_object_mut() {
+                cell.entry("filter".to_string()).or_insert_with(|| json!(""));
+                cell.entry("crf".to_string()).or_insert_with(|| json!(""));
+                cell.entry("pass1".to_string()).or_insert_with(|| json!(""));
+                cell.entry("pass2".to_string()).or_insert_with(|| json!(""));
+                cell.entry("enable_2pass".to_string()).or_insert_with(|| json!(false));
+            }
+        }
+    }
 }
 fn default_profile() -> Value {
     json!({
@@ -43,7 +60,7 @@ fn default_profile() -> Value {
       "subset_sub_dir":"","subset_font_dir":"","subset_ep":"01","subset_sub_sc":"<ep>.zh-hans.ass","subset_sub_tc":"<ep>.zh-hant.ass","mux_video_dir":"","mux_video_name":"","mux_subset_dir":"","mux_output_dir":"","mux_output_name":"","mux_ep":"01","mux_sub_sc":"<ep>.zh-hans.ass","mux_sub_sc_name":"简体中文&日语","mux_sub_sc_default":true,"mux_sub_tc":"<ep>.zh-hant.ass","mux_sub_tc_name":"繁體中文&日語","mux_sub_tc_default":false,"mux_suffix":"[V2]"
     })
 }
-fn default_settings() -> Value { json!({"base_path":"","use_sub_folder":true,"folder_name":"ffmpeg smzase","theme_mode":"light","font_family":"","use_native_font_rendering":true,"param_height_crf":100,"param_height_two_pass":88,"mkvmerge_path":"","assfontsubset_path":"","auto_ep_encode":true,"auto_ep_mux":true,"ep_not_shared":true,"close_behavior":"tray","last_workflow":"encode","default_params_matrix":default_matrix()}) }
+fn default_settings() -> Value { json!({"base_path":"","use_sub_folder":true,"folder_name":"ffmpeg smzase","theme_mode":"light","font_family":"","use_native_font_rendering":true,"param_height_filter":38,"param_height_crf":100,"param_height_two_pass":88,"mkvmerge_path":"","assfontsubset_path":"","auto_ep_encode":true,"auto_ep_mux":true,"ep_not_shared":true,"close_behavior":"tray","last_workflow":"encode","default_params_matrix":default_matrix()}) }
 fn merge_profile_defaults(profile: &mut Value) {
     let defaults = default_profile();
     for suffix in ["with_sub", "no_sub"] {
@@ -81,11 +98,7 @@ fn merge_profile_defaults(profile: &mut Value) {
         for (key, value) in source { target.entry(key.clone()).or_insert_with(|| value.clone()); }
     }
     for matrix_key in ["param_matrix_with_sub", "param_matrix_no_sub"] {
-        let defaults = default_matrix();
-        for hw in HARDWARE { for codec in CODECS {
-            if profile[matrix_key].get(hw).and_then(|x| x.get(codec)).is_none() { profile[matrix_key][hw][codec] = defaults[hw][codec].clone(); }
-            if profile[matrix_key][hw][codec].get("enable_2pass").is_none() { profile[matrix_key][hw][codec]["enable_2pass"] = json!(false); }
-        }}
+        normalize_matrix(&mut profile[matrix_key]);
     }
     if s(profile, "source_dir_with_sub").is_empty() { profile["source_dir_with_sub"] = profile.get("source_dir").cloned().unwrap_or(json!("")); }
     if s(profile, "source_dir_no_sub").is_empty() { profile["source_dir_no_sub"] = profile.get("source_dir").cloned().unwrap_or(json!("")); }
@@ -136,7 +149,8 @@ fn load_state() -> Value {
     let initial_path = startup_dir().join("app_settings.json");
     let settings = merge_defaults(fallback, read_json(&initial_path, read_json(Path::new("app_settings.json"), json!({}))));
     let dir = config_dir(&settings); let _ = fs::create_dir_all(&dir);
-    let settings = merge_defaults(settings, read_json(&dir.join("app_settings.json"), json!({})));
+    let mut settings = merge_defaults(settings, read_json(&dir.join("app_settings.json"), json!({})));
+    normalize_matrix(&mut settings["default_params_matrix"]);
     let profiles = normalize_profiles(read_json(&dir.join("profiles.json"), json!({})));
     let order = normalize_profile_order(&profiles, read_json(&dir.join("profile_order.json"), json!([])));
     let (groups, group_order) = normalize_profile_groups(&profiles, read_json(&dir.join("profile_groups.json"), json!({})), read_json(&dir.join("profile_group_order.json"), json!([])));
@@ -190,13 +204,111 @@ fn pass_params(params: &str, pass: usize, passlog: &str) -> String {
     let has_log = Regex::new(r"(?:^|\s)-passlogfile(?:\s|=)").unwrap().is_match(params);
     format!("{}{}{}", if has_log { String::new() } else { format!("-passlogfile \"{passlog}\" ") }, if has_pass { String::new() } else { format!("-pass {pass} ") }, params)
 }
+fn escape_sub_for_filter(name: &str) -> String {
+    // Inside FFmpeg filtergraph single quotes, a literal apostrophe requires two-level escaping.
+    name.replace('\'', r"'\\\''")
+}
+fn replace_sub_placeholder(input: &str, sub_name: &str) -> String {
+    let escaped = escape_sub_for_filter(sub_name);
+    let mut result = String::with_capacity(input.len() + escaped.len());
+    let mut rest = input;
+    let mut in_single = false;
+    while let Some(pos) = rest.find("<sub>") {
+        let prefix = &rest[..pos];
+        let mut chars = prefix.chars();
+        while let Some(ch) = chars.next() {
+            if !in_single && ch == '\\' {
+                let _ = chars.next();
+            } else if ch == '\'' {
+                in_single = !in_single;
+            }
+        }
+        result.push_str(prefix);
+        if in_single {
+            result.push_str(&escaped);
+        } else {
+            result.push('\'');
+            result.push_str(&escaped);
+            result.push('\'');
+        }
+        rest = &rest[pos + "<sub>".len()..];
+    }
+    result.push_str(rest);
+    result
+}
+fn append_default_sub_filter(chain: &str, sub_name: &str) -> String {
+    let sub_part = format!("subtitles='{}'", escape_sub_for_filter(sub_name));
+    let trimmed = chain.trim().trim_end_matches(',').trim_end();
+    if trimmed.is_empty() {
+        sub_part
+    } else {
+        format!("{trimmed},{sub_part}")
+    }
+}
+fn find_closing_quote(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'"') { return None; }
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' { return Some(i); }
+        i += 1;
+    }
+    None
+}
+fn build_encode_filter(raw_filter: &str, ep: &str, sub_name: Option<&str>) -> Result<String, String> {
+    let filter = replace_ep(raw_filter.trim(), ep);
+    if filter.is_empty() {
+        return Ok(sub_name.map(|name| format!(" -vf \"subtitles='{}'\"", escape_sub_for_filter(name))).unwrap_or_default());
+    }
+    let has_sub_placeholder = filter.contains("<sub>");
+    if sub_name.is_none() && has_sub_placeholder {
+        return Err("无字幕模式不支持 <sub> 占位符，请调整视频滤镜".into());
+    }
+    let explicit_re = Regex::new(r"^(?P<flag>-(?:vf|filter:v(?::\d+)?|filter_complex|lavfi))\s+(?P<rest>.+)$").unwrap();
+    if let Some(caps) = explicit_re.captures(&filter) {
+        let flag = &caps["flag"];
+        let rest = caps["rest"].trim();
+        let is_complex = flag == "-filter_complex" || flag == "-lavfi";
+        if let Some(name) = sub_name {
+            if has_sub_placeholder {
+                return Ok(format!(" {}", replace_sub_placeholder(&filter, name)));
+            }
+            if is_complex {
+                return Ok(format!(" {filter}"));
+            }
+            if rest.starts_with('"') {
+                if let Some(end) = find_closing_quote(rest) {
+                    let merged = append_default_sub_filter(&rest[1..end], name);
+                    return Ok(format!(" {flag} \"{merged}\"{}", &rest[end + 1..]));
+                }
+                let merged = append_default_sub_filter(&rest[1..], name);
+                return Ok(format!(" {flag} \"{merged}\""));
+            }
+            let split = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let merged = append_default_sub_filter(&rest[..split], name);
+            return Ok(format!(" {flag} \"{merged}\"{}", &rest[split..]));
+        }
+        return Ok(format!(" {filter}"));
+    }
+    let chain = match sub_name {
+        Some(name) if has_sub_placeholder => replace_sub_placeholder(&filter, name),
+        Some(name) => append_default_sub_filter(&filter, name),
+        None => filter,
+    };
+    Ok(format!(" -vf {}", quote(chain)))
+}
 fn encode_commands(task: &Value) -> Result<(Vec<String>, String, String, Vec<String>), String> {
     let profile = task.get("profile").ok_or("missing profile")?; let ep = task.get("ep").and_then(Value::as_str).unwrap_or("01"); let kind = task.get("type").and_then(Value::as_str).unwrap_or("NO_SUB"); let suffix = task.get("suffix").and_then(Value::as_str).unwrap_or("").to_string();
     let (src_dir, out_dir, src_t, out_t, sub) = match kind { "NO_SUB" => (s(profile,"source_dir_no_sub"),s(profile,"output_dir_no_sub"),s(profile,"source_no_sub"),s(profile,"out_no_sub"),None), "SC" => (s(profile,"source_dir_with_sub"),s(profile,"output_dir_with_sub"),s(profile,"source_temp"),s(profile,"out_sc"),Some((s(profile,"sub_dir"),s(profile,"sub_sc")))), _ => (s(profile,"source_dir_with_sub"),s(profile,"output_dir_with_sub"),s(profile,"source_temp"),s(profile,"out_tc"),Some((s(profile,"sub_dir"),s(profile,"sub_tc")))) };
     let src = resolve_file(&src_dir, &src_t, ep).ok_or_else(|| format!("❌ 文件缺失: {}", replace_ep(&src_t,ep)))?; let sub_file = sub.as_ref().and_then(|(dir,t)| resolve_file(dir,t,ep)); if kind != "NO_SUB" && sub_file.is_none() { return Err(format!("❌ 字幕文件缺失: {}", replace_ep(&sub.as_ref().unwrap().1,ep))); }
     let mut output_name = replace_ep(&out_t,ep); if !suffix.is_empty() { let p = Path::new(&output_name); let stem = p.file_stem().and_then(|x|x.to_str()).unwrap_or(&output_name); let ext = p.extension().and_then(|x|x.to_str()).map(|x| format!(".{x}")).unwrap_or_default(); output_name = format!("{stem}{suffix}{ext}"); } if output_name.is_empty() { output_name = format!("output_{ep}.mp4"); }
     let output = Path::new(&out_dir).join(output_name).to_string_lossy().into_owned(); let params = param_set(profile,kind); let two = b(&params,"enable_2pass",false); let (p1,p2,crf) = (param_text(&params,"pass1"),param_text(&params,"pass2"),param_text(&params,"crf")); let work = sub.as_ref().map(|x| x.0.clone()).unwrap_or_else(|| out_dir.clone()); let passlog = Path::new(&work).join("ffmpeg2pass").to_string_lossy().into_owned();
-    let filter = sub_file.as_ref().map(|p| format!(" -vf \"subtitles='{}'\"", Path::new(p).file_name().unwrap_or_default().to_string_lossy())).unwrap_or_default(); let mut commands = Vec::new();
+    let sub_name = sub_file.as_ref().and_then(|p| Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned());
+    let filter = build_encode_filter(&param_text(&params, "filter"), ep, sub_name.as_deref())?; let mut commands = Vec::new();
     if two { let a = pass_params(&p1, 1, &passlog); let b2 = pass_params(&p2, 2, &passlog); commands.push(format!("ffmpeg -y -i \"{src}\"{filter} {a}")); commands.push(format!("ffmpeg -y -i \"{src}\"{filter} {b2} \"{output}\"")); } else { commands.push(format!("ffmpeg -y -i \"{src}\"{filter} {crf} \"{output}\"")); }
     let temps = if two { vec![format!("{passlog}-0.log"),format!("{passlog}-0.log.mbtree")] } else { vec![] }; Ok((commands,work,output,temps))
 }
@@ -629,6 +741,89 @@ mod tests {
         assert_eq!(profile["last_ep_no_sub"], "07");
         assert_eq!(profile["mux_suffix_enabled"], false);
         assert_eq!(profile["param_matrix_with_sub"]["NVENC"]["AV1"]["crf"], "-cq 20");
+        assert_eq!(profile["param_matrix_with_sub"]["NVENC"]["AV1"]["filter"], "");
+        assert_eq!(profile["param_matrix_no_sub"]["CPU"]["X264"]["filter"], "");
+    }
+
+    #[test]
+    fn builds_custom_video_filters_for_subtitle_and_no_sub_modes() {
+        assert_eq!(build_encode_filter("", "01", Some("01.zh-hans.ass")).unwrap(), " -vf \"subtitles='01.zh-hans.ass'\"");
+        assert_eq!(build_encode_filter("", "01", None).unwrap(), "");
+        assert_eq!(
+            build_encode_filter("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,ass='<sub>'", "01", Some("01.zh-hans.ass")).unwrap(),
+            " -vf \"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,ass='01.zh-hans.ass'\""
+        );
+        assert_eq!(
+            build_encode_filter("setparams=color_primaries=bt709,ass=<sub>", "01", Some("01.zh-hans.ass")).unwrap(),
+            " -vf \"setparams=color_primaries=bt709,ass='01.zh-hans.ass'\""
+        );
+        assert_eq!(
+            build_encode_filter("setparams=color_primaries=bt709", "01", Some("01.zh-hans.ass")).unwrap(),
+            " -vf \"setparams=color_primaries=bt709,subtitles='01.zh-hans.ass'\""
+        );
+        assert_eq!(
+            build_encode_filter("setparams=color_primaries=bt709,", "01", Some("01.zh-hans.ass")).unwrap(),
+            " -vf \"setparams=color_primaries=bt709,subtitles='01.zh-hans.ass'\""
+        );
+        assert_eq!(
+            build_encode_filter("scale=1920:1080", "01", None).unwrap(),
+            " -vf \"scale=1920:1080\""
+        );
+        assert!(build_encode_filter("setparams=color_primaries=bt709,ass='<sub>'", "01", None).is_err());
+        assert_eq!(
+            build_encode_filter("-vf \"setparams=color_primaries=bt709,ass='<sub>'\"", "01", Some("01.zh-hant.ass")).unwrap(),
+            " -vf \"setparams=color_primaries=bt709,ass='01.zh-hant.ass'\""
+        );
+        assert_eq!(
+            build_encode_filter("-vf \"setparams=color_primaries=bt709\"", "01", Some("01.zh-hans.ass")).unwrap(),
+            " -vf \"setparams=color_primaries=bt709,subtitles='01.zh-hans.ass'\""
+        );
+        assert_eq!(
+            build_encode_filter("-filter:v scale=1280:-2", "01", Some("01.zh-hans.ass")).unwrap(),
+            " -filter:v \"scale=1280:-2,subtitles='01.zh-hans.ass'\""
+        );
+        assert_eq!(
+            build_encode_filter("-filter_complex \"[0:v]setparams=color_primaries=bt709,ass='<sub>'[v]\"", "01", Some("01.zh-hans.ass")).unwrap(),
+            " -filter_complex \"[0:v]setparams=color_primaries=bt709,ass='01.zh-hans.ass'[v]\""
+        );
+        assert_eq!(
+            build_encode_filter("-vf \"scale=1280:-2\"", "01", None).unwrap(),
+            " -vf \"scale=1280:-2\""
+        );
+        assert_eq!(
+            build_encode_filter("lut3d='ep<ep>.cube',ass='<sub>'", "03", Some("[Fansub] Show's, 03.ass")).unwrap(),
+            r#" -vf "lut3d='ep03.cube',ass='[Fansub] Show'\\\''s, 03.ass'""#
+        );
+
+        let dir = temp_dir("encode-filter");
+        fs::write(dir.join("source-02.mkv"), b"").unwrap();
+        fs::write(dir.join("02.zh-hans.ass"), b"").unwrap();
+        fs::write(dir.join("02.zh-hant.ass"), b"").unwrap();
+        let mut profile = default_profile();
+        profile["source_dir_with_sub"] = json!(dir.to_string_lossy());
+        profile["sub_dir"] = json!(dir.to_string_lossy());
+        profile["output_dir_with_sub"] = json!(dir.to_string_lossy());
+        profile["source_temp"] = json!("source-<ep>.mkv");
+        profile["sub_sc"] = json!("<ep>.zh-hans.ass");
+        profile["sub_tc"] = json!("<ep>.zh-hant.ass");
+        profile["out_sc"] = json!("out-<ep>-sc.mp4");
+        profile["out_tc"] = json!("out-<ep>-tc.mp4");
+        profile["param_matrix_with_sub"]["CPU"]["X264"] = json!({
+            "filter": "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,ass='<sub>'",
+            "crf": "-c:v libx264 -crf 18",
+            "pass1": "-c:v libx264 -b:v 4M -an -f null NUL",
+            "pass2": "-c:v libx264 -b:v 4M",
+            "enable_2pass": true
+        });
+        let (sc_cmds, _, _, _) = encode_commands(&json!({"type":"SC","ep":"02","profile":profile,"suffix":""})).unwrap();
+        assert_eq!(sc_cmds.len(), 2);
+        for cmd in &sc_cmds {
+            assert!(cmd.contains("-vf \"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,ass='02.zh-hans.ass'\""));
+        }
+        let (tc_cmds, _, _, _) = encode_commands(&json!({"type":"TC","ep":"02","profile":profile,"suffix":""})).unwrap();
+        assert!(tc_cmds[0].contains("ass='02.zh-hant.ass'"));
+        assert!(tc_cmds[1].contains("ass='02.zh-hant.ass'"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import { Moon, Sun, Settings as SettingsIcon, Plus, Pencil, Trash2, GripVertical, FolderPlus, ChevronDown, ChevronRight, Users } from "lucide-react";
-import { DndContext, PointerSensor, KeyboardSensor, closestCenter, useDroppable, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
+import { Moon, Sun, Settings as SettingsIcon, Plus, Pencil, Trash2, GripVertical, FolderPlus, ChevronRight, Users } from "lucide-react";
+import { DndContext, DragOverlay, MeasuringStrategy, PointerSensor, KeyboardSensor, closestCenter, pointerWithin, defaultDropAnimationSideEffects, useDroppable, useSensor, useSensors, type CollisionDetection, type DragEndEvent, type DragOverEvent, type DragStartEvent, type DropAnimation } from "@dnd-kit/core";
 import { SortableContext, useSortable, sortableKeyboardCoordinates, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { Button } from "./components/ui/button";
@@ -20,37 +20,155 @@ type Workflow = "encode" | "mux";
 type Output = { id: string; line: string; progress?: number | null; pass?: number };
 type Finished = { id: string; success: boolean; stopped: boolean; duration: string };
 type Confirmation = { title: string; description: string; action: string; confirm: () => void };
+type SidebarLayout = { profile_order: string[]; profile_groups: Record<string, ProfileGroup>; profile_group_order: string[] };
+type ActiveSidebarDrag = { kind: "profile"; name: string } | { kind: "group"; id: string };
 const workflowOf = (task: QueueTask): Workflow => isEncode(task.type) ? "encode" : "mux";
 const nextEpisode = (ep: string) => /^\d+$/.test(ep) ? String(Number(ep) + 1).padStart(ep.length, "0") : ep;
 const historyKey = (name: string, ep: string, type: string) => JSON.stringify([name, ep, type]);
+const sidebarDropAnimation: DropAnimation = {
+  duration: 210,
+  easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+  sideEffects: defaultDropAnimationSideEffects({ styles: { active: { opacity: "0.45" } } }),
+};
 
-function SortableProfile({ name, active, selected, grouped, select, rename, remove }: { name: string; active: boolean; selected: boolean; grouped?: boolean; select: (event: ReactMouseEvent<HTMLButtonElement>) => void; rename: () => void; remove: () => void }) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: name, transition: { duration: 180, easing: "ease" } });
+const cloneSidebar = (layout: SidebarLayout): SidebarLayout => ({
+  profile_order: [...layout.profile_order],
+  profile_group_order: [...layout.profile_group_order],
+  profile_groups: Object.fromEntries(Object.entries(layout.profile_groups).map(([id, group]) => [id, { ...group, profile_order: [...group.profile_order] }])),
+});
+const ownerGroupOf = (layout: SidebarLayout, name: string) => layout.profile_group_order.find(id => layout.profile_groups[id]?.profile_order.includes(name)) ?? null;
+const ungroupedOf = (layout: SidebarLayout, profiles: Record<string, Profile>) => {
+  const grouped = new Set(layout.profile_group_order.flatMap(id => layout.profile_groups[id]?.profile_order ?? []));
+  return layout.profile_order.filter(name => profiles[name] && !grouped.has(name));
+};
+const rebuildCanonicalOrder = (ungrouped: string[], groups: Record<string, ProfileGroup>, groupOrder: string[], profiles: Record<string, Profile>) => {
+  const seen = new Set<string>();
+  const order: string[] = [];
+  for (const name of ungrouped) if (profiles[name] && !seen.has(name)) { seen.add(name); order.push(name); }
+  for (const id of groupOrder) {
+    for (const name of groups[id]?.profile_order ?? []) if (profiles[name] && !seen.has(name)) { seen.add(name); order.push(name); }
+  }
+  for (const name of Object.keys(profiles)) if (!seen.has(name)) { seen.add(name); order.push(name); }
+  return order;
+};
+const moveProfileInLayout = (
+  layout: SidebarLayout,
+  profiles: Record<string, Profile>,
+  activeName: string,
+  overId: string,
+  insertAfter: boolean,
+  allowCollapsedGroup: boolean,
+): SidebarLayout | null => {
+  const sourceGroup = ownerGroupOf(layout, activeName);
+  let destGroup: string | null;
+  let targetItem: string | null = null;
+  if (overId === "ungrouped") destGroup = null;
+  else if (overId.startsWith("group-drop:")) destGroup = overId.slice("group-drop:".length);
+  else if (overId.startsWith("group-empty:")) destGroup = overId.slice("group-empty:".length);
+  else if (overId.startsWith("group:")) destGroup = overId.slice("group:".length);
+  else {
+    destGroup = ownerGroupOf(layout, overId);
+    targetItem = overId;
+  }
+  if (destGroup && !layout.profile_groups[destGroup]) return null;
+  if (destGroup && layout.profile_groups[destGroup].collapsed && !allowCollapsedGroup) return null;
+
+  const next = cloneSidebar(layout);
+  const ungrouped = ungroupedOf(next, profiles);
+
+  if (sourceGroup === destGroup) {
+    if (!targetItem || targetItem === activeName) return null;
+    const list = sourceGroup ? next.profile_groups[sourceGroup].profile_order : ungrouped;
+    const from = list.indexOf(activeName);
+    const to = list.indexOf(targetItem);
+    if (from < 0 || to < 0 || from === to) return null;
+    const [moved] = list.splice(from, 1);
+    list.splice(to, 0, moved);
+    if (sourceGroup) next.profile_groups[sourceGroup].profile_order = list;
+    next.profile_order = rebuildCanonicalOrder(ungrouped, next.profile_groups, next.profile_group_order, profiles);
+    return next;
+  }
+
+  if (sourceGroup) {
+    next.profile_groups[sourceGroup].profile_order = next.profile_groups[sourceGroup].profile_order.filter(name => name !== activeName);
+  } else {
+    const index = ungrouped.indexOf(activeName);
+    if (index >= 0) ungrouped.splice(index, 1);
+  }
+
+  const destList = destGroup ? next.profile_groups[destGroup].profile_order : ungrouped;
+  let insertAt = destList.length;
+  if (targetItem) {
+    const overIndex = destList.indexOf(targetItem);
+    if (overIndex >= 0) insertAt = overIndex + (insertAfter ? 1 : 0);
+  } else if (destGroup) {
+    if (next.profile_groups[destGroup].collapsed) {
+      insertAt = destList.length;
+    } else {
+      const sourceIndex = sourceGroup ? next.profile_group_order.indexOf(sourceGroup) : -1;
+      const destIndex = next.profile_group_order.indexOf(destGroup);
+      insertAt = sourceIndex < destIndex ? 0 : destList.length;
+    }
+  }
+  destList.splice(insertAt, 0, activeName);
+  if (destGroup) next.profile_groups[destGroup].profile_order = destList;
+  next.profile_order = rebuildCanonicalOrder(ungrouped, next.profile_groups, next.profile_group_order, profiles);
+  return next;
+};
+
+function SortableProfile({ name, active, selected, grouped, dragKind, select, rename, remove }: { name: string; active: boolean; selected: boolean; grouped?: boolean; dragKind: ActiveSidebarDrag["kind"] | null; select: (event: ReactMouseEvent<HTMLButtonElement>) => void; rename: () => void; remove: () => void }) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: name,
+    disabled: dragKind === "group",
+    transition: { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+  });
   return <ContextMenu><ContextMenuTrigger asChild onContextMenu={event => event.stopPropagation()}>
-    <button ref={setNodeRef} {...attributes} {...listeners} className={"profile " + (active ? "active " : "") + (selected ? "selected " : "") + (grouped ? "grouped " : "") + (isDragging ? "dragging" : "")} aria-pressed={active} aria-selected={selected} title={name} onClick={select} style={{ transform: CSS.Transform.toString(transform), transition }}>
+    <button ref={setNodeRef} {...attributes} {...listeners} className={"profile " + (active ? "active " : "") + (selected ? "selected " : "") + (grouped ? "grouped " : "") + (isDragging ? "dragging" : "")} aria-pressed={active} aria-selected={selected} title={dragKind ? undefined : name} onClick={select} style={{ transform: isDragging ? undefined : CSS.Translate.toString(transform), transition }}>
       <GripVertical className="profile-grip" size={14} aria-hidden="true" /><span>{name}</span>
     </button>
   </ContextMenuTrigger><ContextMenuContent><ContextMenuItem onSelect={rename}><Pencil size={14} />重命名</ContextMenuItem><ContextMenuItem className="danger" onSelect={remove}><Trash2 size={14} />删除配置</ContextMenuItem></ContextMenuContent></ContextMenu>;
 }
 
-function UngroupedDropZone({ children }: { children: ReactNode }) {
-  const { setNodeRef, isOver } = useDroppable({ id: "ungrouped" });
-  return <div ref={setNodeRef} className={"profile-ungrouped-drop" + (isOver ? " drop-over" : "")}>{children}</div>;
+function UngroupedDropZone({ empty, draggingProfile, highlighted, children }: { empty: boolean; draggingProfile: boolean; highlighted: boolean; children: ReactNode }) {
+  const { setNodeRef, isOver } = useDroppable({ id: "ungrouped", disabled: !draggingProfile });
+  const active = highlighted || (draggingProfile && isOver);
+  return <div ref={setNodeRef} className={"profile-ungrouped-drop" + (active ? " drop-over" : "") + (draggingProfile && empty ? " empty-active" : "")}>
+    {children}
+    {draggingProfile && empty && <div className="profile-empty-hint">拖到此处移出分组</div>}
+  </div>;
 }
 
-function ProfileGroupRow({ group, rename, remove, toggle, children }: { group: ProfileGroup; rename: () => void; remove: () => void; toggle: () => void; children: ReactNode }) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging, isOver } = useSortable({ id: `group:${group.id}`, transition: { duration: 180, easing: "ease" } });
+function EmptyGroupDropZone({ id, draggingProfile }: { id: string; draggingProfile: boolean }) {
+  const { setNodeRef, isOver } = useDroppable({ id: `group-empty:${id}`, disabled: !draggingProfile });
+  return <div ref={setNodeRef} className={"profile-empty-hint" + (draggingProfile && isOver ? " drop-over" : "")}>拖入配置到此组</div>;
+}
+
+function ProfileGroupRow({ group, dragKind, dropHighlight, rename, remove, toggle, children }: { group: ProfileGroup; dragKind: ActiveSidebarDrag["kind"] | null; dropHighlight: boolean; rename: () => void; remove: () => void; toggle: () => void; children: ReactNode }) {
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
+    id: `group:${group.id}`,
+    disabled: dragKind === "profile",
+    transition: { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+  });
+  const { setNodeRef: setDropRef, isOver: isProfileOver } = useDroppable({
+    id: `group-drop:${group.id}`,
+    disabled: dragKind === "group",
+  });
+  const highlighted = dropHighlight || (dragKind === "profile" && isProfileOver);
   return <ContextMenu><ContextMenuTrigger asChild>
-    <div className="profile-group-shell" style={{ transform: CSS.Transform.toString(transform), transition }}>
-      <div ref={setNodeRef} className={"profile-group" + (isOver ? " drop-over" : "") + (isDragging ? " dragging" : "")}>
+    <div ref={setNodeRef} className={"profile-group-shell" + (isDragging ? " dragging" : "") + (highlighted ? " drop-over" : "")} style={{ transform: isDragging ? undefined : CSS.Translate.toString(transform), transition }}>
+      <div ref={setDropRef} className={"profile-group" + (highlighted ? " drop-over" : "") + (isDragging ? " dragging" : "")}>
         <div className="profile-group-header-wrap">
-          <button {...attributes} {...listeners} className="profile-group-header" aria-label={group.name} aria-expanded={!group.collapsed} onClick={toggle} title={group.name}>
-          <GripVertical className="profile-group-grip" size={14} aria-hidden="true" />{group.collapsed ? <ChevronRight size={15} aria-hidden="true" /> : <ChevronDown size={15} aria-hidden="true" />}
-          <Users size={14} aria-hidden="true" /><span>{group.name}</span><small>{group.profile_order.length}</small>
+          <button ref={setActivatorNodeRef} {...attributes} {...listeners} className="profile-group-header" aria-label={group.name} aria-expanded={!group.collapsed} onClick={toggle} title={dragKind ? undefined : group.name}>
+            <GripVertical className="profile-group-grip" size={14} aria-hidden="true" />
+            <ChevronRight className={"profile-group-chevron" + (!group.collapsed ? " expanded" : "")} size={15} aria-hidden="true" />
+            <Users size={14} aria-hidden="true" /><span>{group.name}</span><small>{group.profile_order.length}</small>
           </button>
         </div>
       </div>
-      {!group.collapsed && <div className="profile-group-list">{children}</div>}
+      {!group.collapsed && <div className="profile-group-list">
+        {children}
+        {group.profile_order.length === 0 && <EmptyGroupDropZone id={group.id} draggingProfile={dragKind === "profile"} />}
+      </div>}
     </div>
   </ContextMenuTrigger><ContextMenuContent><ContextMenuItem onSelect={rename}><Pencil size={14} />重命名组</ContextMenuItem><ContextMenuItem className="danger" onSelect={remove}><Trash2 size={14} />删除组</ContextMenuItem></ContextMenuContent></ContextMenu>;
 }
@@ -70,22 +188,28 @@ export default function App() {
   const [nameDialog, setNameDialog] = useState<{ target: string | null; kind: "profile" | "group" } | null>(null);
   const [selectedProfiles, setSelectedProfiles] = useState<string[]>([]);
   const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null);
+  const [activeDrag, setActiveDrag] = useState<ActiveSidebarDrag | null>(null);
+  const [dragPreview, setDragPreview] = useState<SidebarLayout | null>(null);
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [notice, setNotice] = useState("");
   const stateRef = useRef(state);
+  const dragPreviewRef = useRef<SidebarLayout | null>(null);
   const activeRef = useRef<Record<Workflow, QueueTask | null>>({ encode: null, mux: null });
   const startedAt = useRef(0);
   const completed = useRef(new Set<string>());
   const closeHandler = useRef<(quit: boolean) => void>(() => {});
   stateRef.current = state;
+  dragPreviewRef.current = dragPreview;
   const workflow = state?.settings.last_workflow ?? "encode";
   const dark = state?.settings.theme_mode === "dark";
   const startupSettled = !!state || !!startupError;
   const profile = state?.profiles[profileName];
-  const profileGroups = state ? state.profile_group_order.map(id => state.profile_groups[id]).filter((group): group is ProfileGroup => !!group) : [];
+  const sidebarLayout: SidebarLayout | null = dragPreview ?? (state ? { profile_order: state.profile_order, profile_groups: state.profile_groups, profile_group_order: state.profile_group_order } : null);
+  const profileGroups = sidebarLayout ? sidebarLayout.profile_group_order.map(id => sidebarLayout.profile_groups[id]).filter((group): group is ProfileGroup => !!group) : [];
   const groupedNames = new Set(profileGroups.flatMap(group => group.profile_order));
-  const profileNames = state ? state.profile_order.filter(name => state.profiles[name] && !groupedNames.has(name)) : [];
-  const profileSensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }), useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }));
+  const profileNames = state && sidebarLayout ? sidebarLayout.profile_order.filter(name => state.profiles[name] && !groupedNames.has(name)) : [];
+  const profileSensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }), useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }));
   const running = !!active[workflow];
   const visibleTasks = tasks.filter(task => workflowOf(task) === workflow);
   const appendLog = (task: QueueTask, line: string) => {
@@ -318,60 +442,97 @@ export default function App() {
     for (const name of Object.keys(current.profiles)) if (!seen.has(name)) { seen.add(name); order.push(name); }
     return order;
   };
-  const groupForProfile = (current: AppState, name: string) => current.profile_group_order.find(id => current.profile_groups[id]?.profile_order.includes(name)) ?? null;
-  const reorderGroups = ({ active, over }: DragEndEvent) => {
-    if (!over) return;
-    const activeId = String(active.id).startsWith("group:") ? String(active.id).slice("group:".length) : "";
-    if (!activeId) return;
-    setState(previous => {
-      if (!previous) return previous;
-      const overRaw = String(over.id);
-      const overId = overRaw.startsWith("group:") ? overRaw.slice("group:".length) : groupForProfile(previous, overRaw);
-      if (!overId || activeId === overId) return previous;
-      const order = [...previous.profile_group_order];
-      const from = order.indexOf(activeId), target = order.indexOf(overId);
-      if (from < 0 || target < 0) return previous;
-      order.splice(from, 1);
-      const insertAt = from < target ? target : target;
-      order.splice(insertAt, 0, activeId);
-      return { ...previous, profile_group_order: order, profile_order: canonicalProfileOrder(previous, previous.profile_groups, order) };
-    });
+  const sidebarCollision: CollisionDetection = args => {
+    const activeId = String(args.active.id);
+    if (activeId.startsWith("group:")) {
+      const groupsOnly = args.droppableContainers.filter(container => String(container.id).startsWith("group:"));
+      const hits = pointerWithin({ ...args, droppableContainers: groupsOnly });
+      return hits.length > 0 ? hits : closestCenter({ ...args, droppableContainers: groupsOnly });
+    }
+    const valid = args.droppableContainers.filter(container => !String(container.id).startsWith("group:"));
+    const pointerHits = pointerWithin({ ...args, droppableContainers: valid });
+    if (pointerHits.length > 0) {
+      const specific = pointerHits.filter(hit => String(hit.id) !== "ungrouped");
+      if (specific.length > 0) {
+        const specificIds = new Set(specific.map(hit => hit.id));
+        return closestCenter({ ...args, droppableContainers: valid.filter(container => specificIds.has(container.id)) });
+      }
+      return pointerHits;
+    }
+    const fallback = profileNames.length > 0 ? valid.filter(container => String(container.id) !== "ungrouped") : valid;
+    return closestCenter({ ...args, droppableContainers: fallback });
   };
-  const reorderProfiles = ({ active, over }: DragEndEvent) => {
-    if (!over) return;
-    const activeName = String(active.id), overId = String(over.id);
-    if (activeName === overId) return;
+  const onSidebarDragStart = ({ active }: DragStartEvent) => {
+    if (!state) return;
+    const raw = String(active.id);
+    const nextDrag: ActiveSidebarDrag = raw.startsWith("group:") ? { kind: "group", id: raw.slice("group:".length) } : { kind: "profile", name: raw };
+    const snapshot = cloneSidebar({ profile_order: state.profile_order, profile_groups: state.profile_groups, profile_group_order: state.profile_group_order });
+    setActiveDrag(nextDrag);
+    setDragPreview(snapshot);
+    dragPreviewRef.current = snapshot;
+    setDropTargetId(null);
+  };
+  const onSidebarDragOver = ({ active, over }: DragOverEvent) => {
+    if (!state || !over) { setDropTargetId(null); return; }
+    const activeRaw = String(active.id);
+    const overRaw = String(over.id);
+    if (activeRaw.startsWith("group:")) return;
+    const current = dragPreviewRef.current;
+    if (!current) return;
+    const sourceGroup = ownerGroupOf(current, activeRaw);
+    const destGroup = overRaw === "ungrouped" ? null : overRaw.startsWith("group-drop:") ? overRaw.slice("group-drop:".length) : overRaw.startsWith("group-empty:") ? overRaw.slice("group-empty:".length) : ownerGroupOf(current, overRaw);
+    if (destGroup && current.profile_groups[destGroup]?.collapsed) {
+      setDropTargetId(`group-drop:${destGroup}`);
+      return;
+    }
+    setDropTargetId(overRaw === "ungrouped" || overRaw.startsWith("group-drop:") || overRaw.startsWith("group-empty:") ? overRaw : null);
+    if (sourceGroup === destGroup) return;
+    const translated = active.rect.current.translated;
+    const insertAfter = Boolean(translated && translated.top + translated.height / 2 > over.rect.top + over.rect.height / 2);
+    const updated = moveProfileInLayout(current, state.profiles, activeRaw, overRaw, insertAfter, false);
+    if (updated) {
+      dragPreviewRef.current = updated;
+      setDragPreview(updated);
+    }
+  };
+  const onSidebarDragCancel = () => {
+    setActiveDrag(null);
+    setDragPreview(null);
+    dragPreviewRef.current = null;
+    setDropTargetId(null);
+  };
+  const onSidebarDragEnd = ({ active, over }: DragEndEvent) => {
+    const preview = dragPreviewRef.current;
+    setActiveDrag(null);
+    setDragPreview(null);
+    dragPreviewRef.current = null;
+    setDropTargetId(null);
+    if (!state || !over) return;
+    const activeRaw = String(active.id);
+    const overRaw = String(over.id);
+    if (activeRaw.startsWith("group:")) {
+      const activeId = activeRaw.slice("group:".length);
+      const overId = overRaw.startsWith("group:") ? overRaw.slice("group:".length) : ownerGroupOf(preview ?? state, overRaw);
+      if (!overId || activeId === overId) return;
+      setState(previous => {
+        if (!previous) return previous;
+        const order = [...previous.profile_group_order];
+        const from = order.indexOf(activeId), target = order.indexOf(overId);
+        if (from < 0 || target < 0 || from === target) return previous;
+        order.splice(from, 1);
+        order.splice(target, 0, activeId);
+        return { ...previous, profile_group_order: order, profile_order: canonicalProfileOrder(previous, previous.profile_groups, order) };
+      });
+      return;
+    }
+    const base = preview ?? cloneSidebar({ profile_order: state.profile_order, profile_groups: state.profile_groups, profile_group_order: state.profile_group_order });
+    const translated = active.rect.current.translated;
+    const insertAfter = Boolean(translated && translated.top + translated.height / 2 > over.rect.top + over.rect.height / 2);
+    const finalLayout = moveProfileInLayout(base, state.profiles, activeRaw, overRaw, insertAfter, true) ?? base;
     setState(previous => {
       if (!previous) return previous;
-      const groups = Object.fromEntries(Object.entries(previous.profile_groups).map(([id, group]) => [id, { ...group, profile_order: [...group.profile_order] }])) as Record<string, ProfileGroup>;
-      const sourceGroup = groupForProfile(previous, activeName);
-      const destinationGroup = overId.startsWith("group:") ? overId.slice("group:".length) || null : overId === "ungrouped" ? null : groupForProfile(previous, overId);
-      if (destinationGroup && !groups[destinationGroup]) return previous;
-      const originalDestinationMembers = destinationGroup ? previous.profile_groups[destinationGroup]?.profile_order ?? [] : previous.profile_order.filter(name => !groupedNames.has(name));
-      const originalFromIndex = originalDestinationMembers.indexOf(activeName);
-      const originalTargetIndex = originalDestinationMembers.indexOf(overId);
-      if (sourceGroup) groups[sourceGroup].profile_order = groups[sourceGroup].profile_order.filter(name => name !== activeName);
-      const baseOrder = previous.profile_order.filter(name => name !== activeName);
-      const targetMembers = destinationGroup ? groups[destinationGroup].profile_order : baseOrder.filter(name => !Object.values(groups).some(group => group.profile_order.includes(name)));
-      let index = targetMembers.length;
-      if (!overId.startsWith("group:") && overId !== "ungrouped") {
-        const targetIndex = targetMembers.indexOf(overId);
-        if (targetIndex >= 0) index = targetIndex + (sourceGroup === destinationGroup && originalFromIndex >= 0 && originalFromIndex < originalTargetIndex ? 1 : 0);
-      }
-      targetMembers.splice(index, 0, activeName);
-      if (destinationGroup) groups[destinationGroup].profile_order = targetMembers;
-      else {
-        const grouped = new Set(Object.values(groups).flatMap(group => group.profile_order));
-        const ungrouped = baseOrder.filter(name => !grouped.has(name));
-        const removedIndex = ungrouped.indexOf(activeName);
-        if (removedIndex >= 0) ungrouped.splice(removedIndex, 1);
-        const targetName = !overId.startsWith("group:") && overId !== "ungrouped" ? overId : null;
-        const targetPosition = targetName ? Math.max(0, ungrouped.indexOf(targetName)) : ungrouped.length;
-        const insertAt = targetName && !sourceGroup && originalFromIndex >= 0 && originalFromIndex < originalTargetIndex ? targetPosition + 1 : targetPosition;
-        ungrouped.splice(insertAt, 0, activeName);
-        return { ...previous, profile_groups: groups, profile_order: [...ungrouped, ...previous.profile_group_order.flatMap(id => groups[id]?.profile_order ?? [])] };
-      }
-      return { ...previous, profile_groups: groups, profile_order: canonicalProfileOrder(previous, groups, previous.profile_group_order) };
+      const unchanged = JSON.stringify([previous.profile_order, previous.profile_groups, previous.profile_group_order]) === JSON.stringify([finalLayout.profile_order, finalLayout.profile_groups, finalLayout.profile_group_order]);
+      return unchanged ? previous : { ...previous, ...finalLayout };
     });
   };
   const selectProfile = (name: string, event: ReactMouseEvent<HTMLButtonElement>) => {
@@ -395,7 +556,7 @@ export default function App() {
     if (nameDialog.kind === "group") {
       const orderedProfiles = [...profileNames, ...profileGroups.flatMap(group => group.profile_order)];
       const members = target ? (state.profile_groups[target]?.profile_order ?? []) : orderedProfiles.filter(profileName => selectedProfiles.includes(profileName));
-      if (members.length < 2) return;
+      if (!target && members.length < 2) return;
       const id = target ?? `group-${crypto.randomUUID()}`;
       setState(previous => {
         if (!previous) return previous;
@@ -475,21 +636,32 @@ export default function App() {
         <Button variant="outline" className="new-profile" onClick={() => setNameDialog({ target: null, kind: "profile" })}><Plus size={17} />新建配置</Button>
         <Button variant="outline" className="new-group" aria-label="新建组" disabled={selectedProfiles.length < 2} onClick={() => setNameDialog({ target: null, kind: "group" })}><FolderPlus size={16} />新建组{selectedProfiles.length > 1 ? ` (${selectedProfiles.length})` : ""}</Button>
       </div>
-      <DndContext sensors={profileSensors} collisionDetection={closestCenter} onDragEnd={event => String(event.active.id).startsWith("group:") ? reorderGroups(event) : reorderProfiles(event)} accessibility={{ screenReaderInstructions: { draggable: "按空格拾起配置或组，用上下方向键调整位置，再按空格放下；按 Escape 取消。" } }}>
-        <div className="profile-list" aria-label="配置列表">
-          <UngroupedDropZone>
+      <DndContext sensors={profileSensors} collisionDetection={sidebarCollision} measuring={{ droppable: { strategy: MeasuringStrategy.Always } }} onDragStart={onSidebarDragStart} onDragOver={onSidebarDragOver} onDragEnd={onSidebarDragEnd} onDragCancel={onSidebarDragCancel} accessibility={{ screenReaderInstructions: { draggable: "按空格拾起配置或组，用上下方向键调整位置，再按空格放下；按 Escape 取消。" } }}>
+        <div className={"profile-list" + (activeDrag ? " is-dragging" : "")} aria-label="配置列表">
+          <UngroupedDropZone empty={profileNames.length === 0} draggingProfile={activeDrag?.kind === "profile"} highlighted={dropTargetId === "ungrouped"}>
             <SortableContext items={profileNames} strategy={verticalListSortingStrategy}>
-              {profileNames.map(name => <SortableProfile key={name} name={name} active={name === profileName} selected={selectedProfiles.includes(name)} select={event => selectProfile(name, event)} rename={() => setNameDialog({ target: name, kind: "profile" })} remove={() => deleteProfile(name)} />)}
+              {profileNames.map(name => <SortableProfile key={name} name={name} active={name === profileName} selected={selectedProfiles.includes(name)} dragKind={activeDrag?.kind ?? null} select={event => selectProfile(name, event)} rename={() => setNameDialog({ target: name, kind: "profile" })} remove={() => deleteProfile(name)} />)}
             </SortableContext>
           </UngroupedDropZone>
           <SortableContext items={profileGroups.map(group => `group:${group.id}`)} strategy={verticalListSortingStrategy}>
             {profileGroups.map(group => <SortableContext key={group.id} items={group.profile_order} strategy={verticalListSortingStrategy}>
-              <ProfileGroupRow group={group} toggle={() => setState(previous => previous && { ...previous, profile_groups: { ...previous.profile_groups, [group.id]: { ...group, collapsed: !group.collapsed } } })} rename={() => setNameDialog({ target: group.id, kind: "group" })} remove={() => deleteGroup(group.id)}>
-                {group.profile_order.filter(name => state.profiles[name]).map(name => <SortableProfile key={name} name={name} grouped active={name === profileName} selected={selectedProfiles.includes(name)} select={event => selectProfile(name, event)} rename={() => setNameDialog({ target: name, kind: "profile" })} remove={() => deleteProfile(name)} />)}
+              <ProfileGroupRow group={group} dragKind={activeDrag?.kind ?? null} dropHighlight={dropTargetId === `group-drop:${group.id}` || dropTargetId === `group-empty:${group.id}`} toggle={() => setState(previous => previous && { ...previous, profile_groups: { ...previous.profile_groups, [group.id]: { ...group, collapsed: !group.collapsed } } })} rename={() => setNameDialog({ target: group.id, kind: "group" })} remove={() => deleteGroup(group.id)}>
+                {group.profile_order.filter(name => state.profiles[name]).map(name => <SortableProfile key={name} name={name} grouped active={name === profileName} selected={selectedProfiles.includes(name)} dragKind={activeDrag?.kind ?? null} select={event => selectProfile(name, event)} rename={() => setNameDialog({ target: name, kind: "profile" })} remove={() => deleteProfile(name)} />)}
               </ProfileGroupRow>
             </SortableContext>)}
           </SortableContext>
         </div>
+        <DragOverlay style={{ pointerEvents: "none" }} dropAnimation={sidebarDropAnimation}>
+          {activeDrag?.kind === "profile" ? <div className={"profile-drag-overlay" + (activeDrag.name === profileName ? " active" : "")}>
+            <GripVertical className="profile-grip" size={14} aria-hidden="true" /><span>{activeDrag.name}</span>
+          </div> : activeDrag?.kind === "group" && sidebarLayout?.profile_groups[activeDrag.id] ? <div className="group-drag-overlay">
+            <GripVertical className="profile-group-grip" size={14} aria-hidden="true" />
+            <ChevronRight className={"profile-group-chevron" + (!sidebarLayout.profile_groups[activeDrag.id].collapsed ? " expanded" : "")} size={15} aria-hidden="true" />
+            <Users size={14} aria-hidden="true" />
+            <span>{sidebarLayout.profile_groups[activeDrag.id].name}</span>
+            <small>{sidebarLayout.profile_groups[activeDrag.id].profile_order.length}</small>
+          </div> : null}
+        </DragOverlay>
       </DndContext>
       <div className="sidebar-bottom"><div className="sidebar-actions">
         <Button variant="outline" size="icon" aria-label="切换主题" title="切换深浅色模式" onClick={() => updateSettings({ theme_mode: dark ? "light" : "dark" })}>{dark ? <Sun size={17} /> : <Moon size={17} />}</Button>
@@ -497,7 +669,7 @@ export default function App() {
       </div></div>
     </aside>
     <main className="main-content">
-      {profile ? workflow === "encode" ? <EncodeWorkspace profile={profile} update={updateProfile} browse={browse} paramHeights={{ crf: state.settings.param_height_crf, twoPass: state.settings.param_height_two_pass }} onParamHeightChange={(key, height) => updateSettings({ [key]: height })} add={add} batch={() => setBatchOpen(true)} /> : <MuxWorkspace profile={profile} update={updateProfile} browse={browse} paramHeights={{ crf: state.settings.param_height_crf, twoPass: state.settings.param_height_two_pass }} onParamHeightChange={(key, height) => updateSettings({ [key]: height })} add={add} start={startDirect} running={running} /> : <div className="empty-state">从左侧新建配置，开始处理视频。</div>}
+      {profile ? workflow === "encode" ? <EncodeWorkspace key="encode" profile={profile} update={updateProfile} browse={browse} paramHeights={{ filter: state.settings.param_height_filter ?? 38, crf: state.settings.param_height_crf, twoPass: state.settings.param_height_two_pass }} onParamHeightChange={(key, height) => updateSettings({ [key]: height })} add={add} batch={() => setBatchOpen(true)} /> : <MuxWorkspace key="mux" profile={profile} update={updateProfile} browse={browse} paramHeights={{ filter: state.settings.param_height_filter ?? 38, crf: state.settings.param_height_crf, twoPass: state.settings.param_height_two_pass }} onParamHeightChange={(key, height) => updateSettings({ [key]: height })} add={add} start={startDirect} running={running} /> : <div className="empty-state">从左侧新建配置，开始处理视频。</div>}
       <div className="bottom-grid"><QueuePanel queues={visibleTasks} reorder={reorder} remove={remove} clear={clear} controls={workflow === "mux" ? controls : undefined} />
         {workflow === "encode" ? <EncodeLogPanel metrics={metrics} log={logs.encode} clear={() => setLogs(previous => ({ ...previous, encode: [] }))} controls={controls} /> : <MuxLogPanel muxLog={logs.mux} subsetLog={logs.subset} clearMux={() => setLogs(previous => ({ ...previous, mux: [] }))} clearSubset={() => setLogs(previous => ({ ...previous, subset: [] }))} />}
       </div>
