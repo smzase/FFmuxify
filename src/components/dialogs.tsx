@@ -106,7 +106,7 @@ export function SettingsDialog({ settings, close, save }: { settings: Settings; 
           <h3>{page} 新配置默认参数</h3>
           <Segmented label="默认编码器" items={CODECS} value={codec} onChange={setCodec} />
           <Check label="启用 2-Pass Mode" checked={current.enable_2pass} onChange={value => update({ default_params_matrix: { ...draft.default_params_matrix, [page]: { ...draft.default_params_matrix[page], [codec]: { ...current, enable_2pass: value } } } })} />
-          <Parameters value={current} height={current.enable_2pass ? draft.param_height_two_pass : draft.param_height_crf} onHeightChange={height => updateParamHeight(current.enable_2pass ? "param_height_two_pass" : "param_height_crf", height)} filterHeight={draft.param_height_filter ?? 38} onFilterHeightChange={height => updateParamHeight("param_height_filter", height)} onChange={patch => update({ default_params_matrix: { ...draft.default_params_matrix, [page]: { ...draft.default_params_matrix[page], [codec]: { ...current, ...patch } } } })} filterPlaceholder="留空使用默认，有字幕模式支持 <sub> 占位符（未写将自动追加字幕）" />
+          <Parameters value={current} height={current.enable_2pass ? draft.param_height_two_pass : draft.param_height_crf} onHeightChange={height => updateParamHeight(current.enable_2pass ? "param_height_two_pass" : "param_height_crf", height)} filterHeight={draft.param_height_filter ?? 40} onFilterHeightChange={height => updateParamHeight("param_height_filter", height)} onChange={patch => update({ default_params_matrix: { ...draft.default_params_matrix, [page]: { ...draft.default_params_matrix[page], [codec]: { ...current, ...patch } } } })} filterPlaceholder="留空使用默认，有字幕模式支持 <sub> 占位符（未写将自动追加字幕）" />
         </div>}
       </div>
     </div>

@@ -59,7 +59,7 @@ export function Segmented({ items, value, onChange, label }: { items: readonly s
 
 const MIN_PARAM_HEIGHT = 60;
 const MAX_PARAM_HEIGHT = 260;
-const MIN_FILTER_HEIGHT = 38;
+const MIN_FILTER_HEIGHT = 40;
 const MAX_FILTER_HEIGHT = 180;
 
 function ResizableEditor({

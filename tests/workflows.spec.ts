@@ -585,6 +585,9 @@ test("dragging profiles works across expanded, collapsed, empty ungrouped zones 
 
 test("settings keep their height and dialogs animate with compact parameter fields", async ({ page }, info) => {
   await loaded(page);
+  const filterFontSize = await page.getByLabel("视频滤镜", { exact: true }).evaluate(node => getComputedStyle(node).fontSize);
+  const crfFontSize = await page.getByLabel("CRF / 单次参数", { exact: true }).evaluate(node => getComputedStyle(node).fontSize);
+  expect(filterFontSize).toBe(crfFontSize);
   expect((await page.getByLabel("CRF / 单次参数", { exact: true }).boundingBox())!.height).toBeCloseTo(100, 2);
   await page.getByLabel("启用 2-Pass Mode", { exact: true }).check();
   expect((await page.getByLabel("Pass 1 参数", { exact: true }).boundingBox())!.height).toBeCloseTo(88, 2);
