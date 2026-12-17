@@ -1,18 +1,43 @@
-export const HARDWARE = ["CPU", "QSV", "NVENC", "VCN"] as const;
-export const CODECS = ["X264", "X265", "X266", "AV1"] as const;
-export type Hardware = typeof HARDWARE[number];
-export type Codec = typeof CODECS[number];
 export type TaskType = "NO_SUB" | "SC" | "TC";
+export type VpyMode = "file" | "inline";
 
-export interface ParamSet { filter: string; crf: string; pass1: string; pass2: string; enable_2pass: boolean }
-export type ParamMatrix = Record<string, Record<string, ParamSet>>;
+export interface VapourSynthConfig {
+  enabled: boolean;
+  mode: VpyMode;
+  vpy_path: string;
+  vpy_script: string;
+  vspipe_args: string;
+  ffmpeg_input_args: string;
+  ffmpeg_id: string;
+}
+
+export interface ParamSet {
+  filter: string;
+  crf: string;
+  pass1: string;
+  pass2: string;
+  enable_2pass: boolean;
+  vapoursynth: VapourSynthConfig;
+}
+
+export interface EncodePreset extends ParamSet {
+  id: string;
+  name: string;
+}
+
+export interface FfmpegEntry {
+  id: string;
+  name: string;
+  path: string;
+}
+
 export interface Profile {
   has_subtitle_mode: boolean;
   source_dir_with_sub: string; output_dir_with_sub: string; source_dir_no_sub: string; output_dir_no_sub: string;
   source_temp: string; sub_dir: string; sub_sc: string; sub_tc: string; out_sc: string; out_tc: string;
   source_no_sub: string; out_no_sub: string; last_ep: string; last_ep_no_sub: string;
-  selected_hw_with_sub: Hardware; selected_codec_with_sub: Codec; selected_hw_no_sub: Hardware; selected_codec_no_sub: Codec;
-  param_matrix_with_sub: ParamMatrix; param_matrix_no_sub: ParamMatrix;
+  selected_preset_with_sub: string; selected_preset_no_sub: string;
+  encode_presets_with_sub: EncodePreset[]; encode_presets_no_sub: EncodePreset[];
   extract_source_dir: string; extract_source_name: string; extract_output_dir: string; extract_output_name: string; extract_ep: string; extract_chapter_file: string;
   extract_no_subs: boolean; extract_no_fonts: boolean; extract_no_chapters: boolean; extract_keep_only_av: boolean; extract_remove_names: boolean;
   subset_sub_dir: string; subset_font_dir: string; subset_ep: string; subset_sub_sc: string; subset_sub_tc: string;
@@ -22,7 +47,15 @@ export interface Profile {
   suffix_enabled_with_sub: boolean; suffix_enabled_no_sub: boolean; suffix_with_sub: string; suffix_no_sub: string;
   [key: string]: unknown;
 }
-export interface Settings { base_path: string; use_sub_folder: boolean; folder_name: string; theme_mode: "light" | "dark"; font_family: string; use_native_font_rendering: boolean; param_height_filter: number; param_height_crf: number; param_height_two_pass: number; mkvmerge_path: string; assfontsubset_path: string; auto_ep_encode: boolean; auto_ep_mux: boolean; ep_not_shared: boolean; close_behavior: "tray" | "exit"; last_workflow: "encode" | "mux"; default_params_matrix: ParamMatrix; }
+export interface Settings {
+  base_path: string; use_sub_folder: boolean; folder_name: string;
+  theme_mode: "light" | "dark"; font_family: string; use_native_font_rendering: boolean;
+  param_height_filter: number; param_height_crf: number; param_height_two_pass: number;
+  mkvmerge_path: string; assfontsubset_path: string; vspipe_path: string; ffmpeg_paths: FfmpegEntry[];
+  auto_ep_encode: boolean; auto_ep_mux: boolean; ep_not_shared: boolean;
+  close_behavior: "tray" | "exit"; last_workflow: "encode" | "mux";
+  default_encode_presets: EncodePreset[];
+}
 export interface SystemFont { family: string; display_name: string; aliases: string[] }
 export interface ProfileGroup { id: string; name: string; collapsed: boolean; profile_order: string[] }
 export interface AppState {

@@ -13,7 +13,7 @@ import { EncodeWorkspace, MuxWorkspace } from "./components/workspaces";
 import { EncodeLogPanel, MuxLogPanel, QueuePanel, emptyMetrics } from "./components/panels";
 import { api } from "./api";
 import { fontStack } from "./lib/fonts";
-import { isEncode, newProfile } from "./state";
+import { activePresetOf, isEncode, newProfile } from "./state";
 import type { AppState, Profile, ProfileGroup, QueueTask, Settings } from "./types";
 
 type Workflow = "encode" | "mux";
@@ -369,9 +369,9 @@ export default function App() {
     if (!ep.trim()) { setNotice("请输入集数"); return null; }
     const p = structuredClone(profile);
     const mode = type === "NO_SUB" ? "no_sub" : "with_sub";
-    const params = (mode === "no_sub" ? p.param_matrix_no_sub : p.param_matrix_with_sub)[String(p["selected_hw_" + mode])]?.[String(p["selected_codec_" + mode])];
+    const params = activePresetOf(p, mode);
     const labels = { extract: "提取", subset: "子集", mux: "混流", SC: "SC", TC: "TC", NO_SUB: "NO_SUB" };
-    const tag = isEncode(type) && params?.enable_2pass ? " [2-Pass]" : "";
+    const tag = (isEncode(type) && params.vapoursynth?.enabled ? " [VS]" : "") + (isEncode(type) && params.enable_2pass ? " [2-Pass]" : "");
     if (!suffix) completed.current.delete(historyKey(profileName, ep.trim(), type));
     return { id: crypto.randomUUID(), type, ep: ep.trim(), suffix: suffix.trim(), profileName, profile: p, description: "[" + labels[type] + "] EP" + ep.trim() + (suffix ? " " + suffix : "") + tag + " - " + profileName, status: "pending", progress: 0, pass: 0 };
   };
@@ -383,7 +383,21 @@ export default function App() {
     const mode = workflowOf(task);
     if (activeRef.current[mode]) return;
     const settings = stateRef.current?.settings;
-    const launched = { ...task, profile: { ...task.profile, mkvmerge_path: settings?.mkvmerge_path ?? "", assfontsubset_path: settings?.assfontsubset_path ?? "" } };
+    const encodePreset = isEncode(task.type) ? activePresetOf(task.profile, task.type === "NO_SUB" ? "no_sub" : "with_sub") : null;
+    const ffmpegId = encodePreset?.vapoursynth?.ffmpeg_id ?? "";
+    const ffmpegEntry = ffmpegId ? settings?.ffmpeg_paths?.find(item => item.id === ffmpegId) : undefined;
+    const launched = {
+      ...task,
+      profile: {
+        ...task.profile,
+        mkvmerge_path: settings?.mkvmerge_path ?? "",
+        assfontsubset_path: settings?.assfontsubset_path ?? "",
+        vspipe_path: settings?.vspipe_path ?? "",
+        vs_ffmpeg_path: ffmpegEntry?.path ?? "",
+        vs_ffmpeg_name: ffmpegEntry?.name ?? "",
+        vs_ffmpeg_missing: Boolean(ffmpegId && !ffmpegEntry),
+      },
+    };
     activeRef.current[mode] = launched;
     setActive(previous => ({ ...previous, [mode]: launched }));
     if (mode === "encode") {
@@ -589,7 +603,7 @@ export default function App() {
       setState(previous => {
         if (!previous) return previous;
         const profile_order = [...previous.profile_order.filter(item => item !== name), name];
-        return { ...previous, profiles: { ...previous.profiles, [name]: newProfile(previous.settings.default_params_matrix) }, profile_order };
+        return { ...previous, profiles: { ...previous.profiles, [name]: newProfile(previous.settings.default_encode_presets) }, profile_order };
       });
     } else {
       const profiles = Object.fromEntries(Object.entries(state.profiles).map(([key, value]) => [key === target ? name : key, value]));
@@ -669,7 +683,7 @@ export default function App() {
       </div></div>
     </aside>
     <main className="main-content">
-      {profile ? workflow === "encode" ? <EncodeWorkspace key="encode" profile={profile} update={updateProfile} browse={browse} paramHeights={{ filter: state.settings.param_height_filter ?? 40, crf: state.settings.param_height_crf, twoPass: state.settings.param_height_two_pass }} onParamHeightChange={(key, height) => updateSettings({ [key]: height })} add={add} batch={() => setBatchOpen(true)} /> : <MuxWorkspace key="mux" profile={profile} update={updateProfile} browse={browse} paramHeights={{ filter: state.settings.param_height_filter ?? 40, crf: state.settings.param_height_crf, twoPass: state.settings.param_height_two_pass }} onParamHeightChange={(key, height) => updateSettings({ [key]: height })} add={add} start={startDirect} running={running} /> : <div className="empty-state">从左侧新建配置，开始处理视频。</div>}
+      {profile ? workflow === "encode" ? <EncodeWorkspace key="encode" profile={profile} update={updateProfile} browse={browse} paramHeights={{ filter: state.settings.param_height_filter ?? 40, crf: state.settings.param_height_crf, twoPass: state.settings.param_height_two_pass }} onParamHeightChange={(key, height) => updateSettings({ [key]: height })} vspipePath={state.settings.vspipe_path} ffmpegPaths={state.settings.ffmpeg_paths} onNotice={setNotice} add={add} batch={() => setBatchOpen(true)} /> : <MuxWorkspace key="mux" profile={profile} update={updateProfile} browse={browse} paramHeights={{ filter: state.settings.param_height_filter ?? 40, crf: state.settings.param_height_crf, twoPass: state.settings.param_height_two_pass }} onParamHeightChange={(key, height) => updateSettings({ [key]: height })} add={add} start={startDirect} running={running} /> : <div className="empty-state">从左侧新建配置，开始处理视频。</div>}
       <div className="bottom-grid"><QueuePanel queues={visibleTasks} reorder={reorder} remove={remove} clear={clear} controls={workflow === "mux" ? controls : undefined} />
         {workflow === "encode" ? <EncodeLogPanel metrics={metrics} log={logs.encode} clear={() => setLogs(previous => ({ ...previous, encode: [] }))} controls={controls} /> : <MuxLogPanel muxLog={logs.mux} subsetLog={logs.subset} clearMux={() => setLogs(previous => ({ ...previous, mux: [] }))} clearSubset={() => setLogs(previous => ({ ...previous, subset: [] }))} />}
       </div>

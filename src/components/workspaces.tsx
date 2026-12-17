@@ -1,29 +1,59 @@
+import { useState } from "react";
 import { ListPlus, Play, Plus } from "lucide-react";
+import { api } from "../api";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Card, CardContent } from "./ui/card";
-import { Check, Field, Parameters, Segmented } from "./fields";
-import { CODECS, HARDWARE, type Codec, type Hardware, type Profile, type QueueTask, type TaskType } from "../types";
-import { emptyParams } from "../state";
+import { Check, Field, Parameters, Segmented, VapourSynthBar } from "./fields";
+import { ManagedPresetBar, VapourSynthDialog } from "./dialogs";
+import type { EncodePreset, FfmpegEntry, Profile, QueueTask, TaskType, VapourSynthConfig } from "../types";
+import { activePresetOf, defaultPresets, normalizeVapourSynth } from "../state";
 
 type ParamHeightKey = "param_height_filter" | "param_height_crf" | "param_height_two_pass";
 type WorkspaceProps = { profile: Profile; update: (patch: Partial<Profile>) => void; browse: (key: keyof Profile, file?: boolean) => void; paramHeights: { filter: number; crf: number; twoPass: number }; onParamHeightChange: (key: ParamHeightKey, height: number) => void };
 
-export function EncodeWorkspace({ profile: p, update, browse, paramHeights, onParamHeightChange, add, batch }: WorkspaceProps & {
+function joinSamplePath(dir: string, name: string, fallback: string): string {
+  const cleanName = name.trim() || fallback;
+  const cleanDir = dir.trim().replace(/[\\/]+$/, "");
+  return cleanDir ? `${cleanDir}\\${cleanName}` : cleanName;
+}
+
+export function EncodeWorkspace({ profile: p, update, browse, paramHeights, onParamHeightChange, vspipePath, ffmpegPaths, onNotice, add, batch }: WorkspaceProps & {
+  vspipePath: string; ffmpegPaths: readonly FfmpegEntry[]; onNotice: (message: string) => void;
   add: (kind: TaskType | "BOTH", ep: string, suffix: string) => void; batch: () => void;
 }) {
+  const [vsDialogOpen, setVsDialogOpen] = useState(false);
   const mode = p.has_subtitle_mode ? "with_sub" : "no_sub";
-  const hardware = p["selected_hw_" + mode] as Hardware;
-  const codec = p["selected_codec_" + mode] as Codec;
-  const matrixKey = p.has_subtitle_mode ? "param_matrix_with_sub" : "param_matrix_no_sub";
-  const param = p[matrixKey][hardware]?.[codec] ?? emptyParams();
+  const presetsKey = p.has_subtitle_mode ? "encode_presets_with_sub" : "encode_presets_no_sub";
+  const selectedKey = p.has_subtitle_mode ? "selected_preset_with_sub" : "selected_preset_no_sub";
+  const presets = p[presetsKey]?.length ? p[presetsKey] : defaultPresets();
+  const param = activePresetOf(p, mode);
+  const vs = normalizeVapourSynth(param.vapoursynth);
   const episodeKey = p.has_subtitle_mode ? "last_ep" : "last_ep_no_sub";
   const suffixEnabled = Boolean(p["suffix_enabled_" + mode]);
   const suffix = String(p["suffix_" + mode] ?? "[V2]");
-  const setParam = (patch: Partial<typeof param>) => update({ [matrixKey]: { ...p[matrixKey], [hardware]: { ...p[matrixKey][hardware], [codec]: { ...param, ...patch } } } });
+  const setParam = (patch: Partial<EncodePreset>) => update({
+    [presetsKey]: presets.map(preset => preset.id === param.id ? { ...preset, ...patch } : preset),
+  });
+  const setVs = (patch: Partial<VapourSynthConfig>) => setParam({ vapoursynth: { ...vs, ...patch } });
+  const browseVpy = async () => {
+    try {
+      const picked = await api.pickFile();
+      if (picked) setVs({ vpy_path: picked });
+    } catch (error) { onNotice(String(error)); }
+  };
+  const ep = String(p[episodeKey] ?? "").trim() || "01";
+  const sampleSrc = p.has_subtitle_mode
+    ? joinSamplePath(p.source_dir_with_sub, p.source_temp.replace(/<ep>/g, ep), `source_${ep}.mkv`)
+    : joinSamplePath(p.source_dir_no_sub, p.source_no_sub.replace(/<ep>/g, ep), `source_${ep}.mkv`);
+  const sampleSubName = (p.sub_sc || `${ep}.zh-hans.ass`).replace(/<ep>/g, ep);
+  const sampleSubPath = joinSamplePath(p.sub_dir, sampleSubName, `${ep}.zh-hans.ass`);
+  const sampleOutput = p.has_subtitle_mode
+    ? joinSamplePath(p.output_dir_with_sub, p.out_sc.replace(/<ep>/g, ep), `output_${ep}.mp4`)
+    : joinSamplePath(p.output_dir_no_sub, p.out_no_sub.replace(/<ep>/g, ep), `output_${ep}.mkv`);
   const folder = (label: string, key: keyof Profile) => <Field label={label} value={String(p[key])} onChange={value => update({ [key]: value })} onBrowse={() => browse(key)} />;
   return <div className="workspace encode-workspace">
-    <Card><CardContent className="encode-settings">
+    <Card><CardContent className={"encode-settings" + (vs.enabled ? " vs-enabled" : "")}>
       <Segmented label="字幕模式" items={["with_sub", "no_sub"]} value={mode} onChange={value => update({ has_subtitle_mode: value === "with_sub" })} />
       {folder("源视频目录", p.has_subtitle_mode ? "source_dir_with_sub" : "source_dir_no_sub")}
       {!p.has_subtitle_mode && <Field label="源视频文件" value={p.source_no_sub} onChange={value => update({ source_no_sub: value })} placeholder="Title - S01E<ep>.mkv" />}
@@ -35,12 +65,37 @@ export function EncodeWorkspace({ profile: p, update, browse, paramHeights, onPa
         <div className="encode-template-row"><Field label="繁体字幕" value={p.sub_tc} onChange={value => update({ sub_tc: value })} /><Field label="输出名称" value={p.out_tc} onChange={value => update({ out_tc: value })} placeholder="Title - S01E<ep> - [CHT_JP].mp4" /></div>
       </> : <Field label="输出名称" value={p.out_no_sub} onChange={value => update({ out_no_sub: value })} placeholder="Title - S01E<ep>.mp4" />}
       <div className="params-head">
-        <Segmented label="硬件" items={HARDWARE} value={hardware} onChange={value => update({ ["selected_hw_" + mode]: value })} />
-        <Segmented label="编码器" items={CODECS} value={codec} onChange={value => update({ ["selected_codec_" + mode]: value })} />
-        <span className="grow" /><Check label="启用 2-Pass Mode" checked={param.enable_2pass} onChange={value => setParam({ enable_2pass: value })} />
+        <ManagedPresetBar
+          presets={presets}
+          value={param.id}
+          onSelect={id => update({ [selectedKey]: id })}
+          onPresetsChange={(next, nextSelected) => update({ [presetsKey]: next, [selectedKey]: nextSelected })}
+        />
+        <span className="grow" />
+        <div className="params-toggles">
+          <Check label="启用 VapourSynth" checked={vs.enabled} onChange={enabled => setVs({ enabled })} />
+          <Check label="启用 2-Pass Mode" checked={param.enable_2pass} onChange={value => setParam({ enable_2pass: value })} />
+        </div>
       </div>
+      {vs.enabled && <VapourSynthBar
+        value={vs}
+        ffmpegPaths={ffmpegPaths}
+        onChange={setVs}
+        onBrowseVpy={() => void browseVpy()}
+        onOpenSettings={() => setVsDialogOpen(true)}
+      />}
       <Parameters value={param} height={param.enable_2pass ? paramHeights.twoPass : paramHeights.crf} onHeightChange={height => onParamHeightChange(param.enable_2pass ? "param_height_two_pass" : "param_height_crf", height)} filterHeight={paramHeights.filter} onFilterHeightChange={height => onParamHeightChange("param_height_filter", height)} onChange={setParam} filterPlaceholder={p.has_subtitle_mode ? "留空默认 subtitles='<sub>'，示例：setparams=...,ass='<sub>'" : "留空不启用，示例：scale=1920:1080 或 -vf \"...\""} />
     </CardContent></Card>
+    {vsDialogOpen && <VapourSynthDialog
+      value={vs}
+      vspipePath={vspipePath}
+      ffmpegPaths={ffmpegPaths}
+      hasSubtitleMode={p.has_subtitle_mode}
+      sample={{ src: sampleSrc, ep, subName: sampleSubName, subPath: sampleSubPath, output: sampleOutput, filter: param.filter, crf: param.crf, pass1: param.pass1, pass2: param.pass2, enable2Pass: param.enable_2pass }}
+      close={() => setVsDialogOpen(false)}
+      submit={next => { setParam({ vapoursynth: next }); setVsDialogOpen(false); }}
+      onError={onNotice}
+    />}
     <Card><CardContent className="encode-controls">
         <Field label="集数" className="episode-field" name={`episode-${mode}`} autoComplete="new-password" value={p[episodeKey]} onChange={value => update({ [episodeKey]: value })} />
       <Button variant="outline" onClick={batch}><ListPlus size={16} />批量多集</Button>

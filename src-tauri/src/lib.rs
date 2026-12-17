@@ -27,49 +27,260 @@ struct StartupWindow {
     ready: AtomicBool,
     maximized: bool,
 }
-const HARDWARE: [&str; 4] = ["CPU", "QSV", "NVENC", "VCN"];
-const CODECS: [&str; 4] = ["X264", "X265", "X266", "AV1"];
+const LEGACY_HARDWARE: [&str; 4] = ["CPU", "QSV", "NVENC", "VCN"];
+const LEGACY_CODECS: [&str; 4] = ["X264", "X265", "X266", "AV1"];
+const DEFAULT_VSPIPE_ARGS: &str = r#"-c y4m -a "src=<src>""#;
+const DEFAULT_VS_FFMPEG_INPUT_ARGS: &str = r#"-f yuv4mpegpipe -i - -i "<src>" -map 0:v:0 -map 1:a:0 -map_chapters 1"#;
+const LEGACY_PROFILE_KEYS: [&str; 13] = [
+    "param_matrix_with_sub", "param_matrix_no_sub", "param_matrix",
+    "selected_hw_with_sub", "selected_hw_no_sub", "selected_hw",
+    "selected_codec_with_sub", "selected_codec_no_sub", "selected_codec",
+    "params_crf", "params_pass1", "params_pass2", "enable_2pass",
+];
+static TEMP_VPY_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn empty_params() -> Value { json!({"filter":"","crf":"","pass1":"","pass2":"","enable_2pass":false}) }
-fn default_matrix() -> Value {
-    let mut outer = Map::new();
-    for hw in HARDWARE { let mut inner = Map::new(); for codec in CODECS { inner.insert(codec.to_string(), empty_params()); } outer.insert(hw.to_string(), Value::Object(inner)); }
-    Value::Object(outer)
+fn default_vapoursynth() -> Value {
+    json!({
+        "enabled": false,
+        "mode": "file",
+        "vpy_path": "",
+        "vpy_script": "",
+        "vspipe_args": DEFAULT_VSPIPE_ARGS,
+        "ffmpeg_input_args": DEFAULT_VS_FFMPEG_INPUT_ARGS,
+        "ffmpeg_id": ""
+    })
 }
-fn normalize_matrix(matrix: &mut Value) {
-    let defaults = default_matrix();
-    if !matrix.is_object() { *matrix = defaults.clone(); }
-    for hw in HARDWARE {
-        if !matrix.get(hw).map(Value::is_object).unwrap_or(false) { matrix[hw] = defaults[hw].clone(); }
-        for codec in CODECS {
-            if !matrix[hw].get(codec).map(Value::is_object).unwrap_or(false) { matrix[hw][codec] = defaults[hw][codec].clone(); }
-            if let Some(cell) = matrix[hw][codec].as_object_mut() {
-                cell.entry("filter".to_string()).or_insert_with(|| json!(""));
-                cell.entry("crf".to_string()).or_insert_with(|| json!(""));
-                cell.entry("pass1".to_string()).or_insert_with(|| json!(""));
-                cell.entry("pass2".to_string()).or_insert_with(|| json!(""));
-                cell.entry("enable_2pass".to_string()).or_insert_with(|| json!(false));
+fn empty_params() -> Value {
+    json!({"filter":"","crf":"","pass1":"","pass2":"","enable_2pass":false,"vapoursynth":default_vapoursynth()})
+}
+fn default_presets() -> Vec<Value> {
+    let mut preset = empty_params();
+    if let Some(obj) = preset.as_object_mut() {
+        obj.insert("id".into(), json!("preset-1"));
+        obj.insert("name".into(), json!("配置1"));
+    }
+    vec![preset]
+}
+fn normalize_vapoursynth(raw: Option<&Value>) -> Value {
+    let Some(obj) = raw.and_then(Value::as_object) else { return default_vapoursynth(); };
+    let mode = if obj.get("mode").and_then(Value::as_str) == Some("inline") { "inline" } else { "file" };
+    json!({
+        "enabled": obj.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        "mode": mode,
+        "vpy_path": obj.get("vpy_path").and_then(Value::as_str).unwrap_or(""),
+        "vpy_script": obj.get("vpy_script").and_then(Value::as_str).unwrap_or(""),
+        "vspipe_args": obj.get("vspipe_args").and_then(Value::as_str).unwrap_or(DEFAULT_VSPIPE_ARGS),
+        "ffmpeg_input_args": obj.get("ffmpeg_input_args").and_then(Value::as_str).unwrap_or(DEFAULT_VS_FFMPEG_INPUT_ARGS),
+        "ffmpeg_id": obj.get("ffmpeg_id").and_then(Value::as_str).unwrap_or("")
+    })
+}
+fn normalize_params(raw: Option<&Value>) -> Value {
+    let Some(obj) = raw.and_then(Value::as_object) else { return empty_params(); };
+    json!({
+        "filter": obj.get("filter").and_then(Value::as_str).unwrap_or(""),
+        "crf": obj.get("crf").and_then(Value::as_str).unwrap_or(""),
+        "pass1": obj.get("pass1").and_then(Value::as_str).unwrap_or(""),
+        "pass2": obj.get("pass2").and_then(Value::as_str).unwrap_or(""),
+        "enable_2pass": obj.get("enable_2pass").and_then(Value::as_bool).unwrap_or(false),
+        "vapoursynth": normalize_vapoursynth(obj.get("vapoursynth"))
+    })
+}
+fn has_param_content(params: &Value) -> bool {
+    let has_text = |key: &str| !params.get(key).and_then(Value::as_str).unwrap_or("").trim().is_empty();
+    let vs = params.get("vapoursynth");
+    let vs_active = vs.and_then(|v| v.get("enabled")).and_then(Value::as_bool).unwrap_or(false)
+        || !vs.and_then(|v| v.get("vpy_path")).and_then(Value::as_str).unwrap_or("").trim().is_empty()
+        || !vs.and_then(|v| v.get("vpy_script")).and_then(Value::as_str).unwrap_or("").trim().is_empty();
+    has_text("filter") || has_text("crf") || has_text("pass1") || has_text("pass2") || vs_active
+}
+fn next_numbered_name(prefix: &str, used: &std::collections::HashSet<String>) -> String {
+    let mut index = 1usize;
+    loop {
+        let candidate = format!("{prefix}{index}");
+        if !used.contains(&candidate) { return candidate; }
+        index += 1;
+    }
+}
+fn migrate_legacy_matrix(raw_matrix: Option<&Value>, selected_hw: &str, selected_codec: &str) -> (Vec<Value>, String) {
+    let mut presets = Vec::new();
+    let mut used_names = std::collections::HashSet::new();
+    let mut selected_id = String::new();
+    if let Some(matrix) = raw_matrix.and_then(Value::as_object) {
+        let mut hw_order: Vec<String> = LEGACY_HARDWARE.iter().filter(|hw| matrix.contains_key(**hw)).map(|hw| (*hw).to_string()).collect();
+        let mut extra_hw: Vec<String> = matrix.keys().filter(|hw| !LEGACY_HARDWARE.contains(&hw.as_str())).cloned().collect();
+        extra_hw.sort();
+        hw_order.extend(extra_hw);
+        for hw in hw_order {
+            let Some(inner) = matrix.get(&hw).and_then(Value::as_object) else { continue; };
+            let mut codec_order: Vec<String> = LEGACY_CODECS.iter().filter(|c| inner.contains_key(**c)).map(|c| (*c).to_string()).collect();
+            let mut extra_codecs: Vec<String> = inner.keys().filter(|c| !LEGACY_CODECS.contains(&c.as_str())).cloned().collect();
+            extra_codecs.sort();
+            codec_order.extend(extra_codecs);
+            for codec in codec_order {
+                let mut params = normalize_params(inner.get(&codec));
+                if !has_param_content(&params) { continue; }
+                let base_name = format!("{hw} {codec}").trim().to_string();
+                let base_name = if base_name.is_empty() { "配置".to_string() } else { base_name };
+                let mut name = base_name.clone();
+                let mut suffix = 2usize;
+                while used_names.contains(&name) {
+                    name = format!("{base_name} ({suffix})");
+                    suffix += 1;
+                }
+                used_names.insert(name.clone());
+                let id = format!("preset-{}", presets.len() + 1);
+                if let Some(obj) = params.as_object_mut() {
+                    obj.insert("id".into(), json!(id));
+                    obj.insert("name".into(), json!(name));
+                }
+                if selected_id.is_empty() && hw == selected_hw && codec == selected_codec {
+                    selected_id = id;
+                }
+                presets.push(params);
             }
         }
     }
+    if presets.is_empty() {
+        return (default_presets(), "preset-1".to_string());
+    }
+    if selected_id.is_empty() {
+        selected_id = presets[0].get("id").and_then(Value::as_str).unwrap_or("preset-1").to_string();
+    }
+    (presets, selected_id)
+}
+fn normalize_preset_list(raw: Option<&Value>) -> Vec<Value> {
+    let Some(items) = raw.and_then(Value::as_array) else { return default_presets(); };
+    let mut presets = Vec::new();
+    let mut used_ids = std::collections::HashSet::new();
+    let mut used_names = std::collections::HashSet::new();
+    for item in items {
+        let Some(obj) = item.as_object() else { continue; };
+        let mut id = obj.get("id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if id.is_empty() || used_ids.contains(&id) {
+            let mut n = presets.len() + 1;
+            while used_ids.contains(&format!("preset-{n}")) { n += 1; }
+            id = format!("preset-{n}");
+        }
+        used_ids.insert(id.clone());
+        let raw_name = obj.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let mut name = if raw_name.is_empty() { next_numbered_name("配置", &used_names) } else { raw_name };
+        if used_names.contains(&name) {
+            let base = name.clone();
+            let mut suffix = 2usize;
+            while used_names.contains(&format!("{base} ({suffix})")) { suffix += 1; }
+            name = format!("{base} ({suffix})");
+        }
+        used_names.insert(name.clone());
+        let mut params = normalize_params(Some(item));
+        if let Some(map) = params.as_object_mut() {
+            map.insert("id".into(), json!(id));
+            map.insert("name".into(), json!(name));
+        }
+        presets.push(params);
+    }
+    if presets.is_empty() { default_presets() } else { presets }
+}
+fn normalize_ffmpeg_paths(raw: Option<&Value>) -> Value {
+    let Some(items) = raw.and_then(Value::as_array) else { return json!([]); };
+    let mut entries = Vec::new();
+    let mut used_ids = std::collections::HashSet::new();
+    let mut used_names = std::collections::HashSet::new();
+    for item in items {
+        let Some(obj) = item.as_object() else { continue; };
+        let mut id = obj.get("id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if id.is_empty() || used_ids.contains(&id) {
+            let mut n = entries.len() + 1;
+            while used_ids.contains(&format!("ffmpeg-{n}")) { n += 1; }
+            id = format!("ffmpeg-{n}");
+        }
+        used_ids.insert(id.clone());
+        let raw_name = obj.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let name = if raw_name.is_empty() { next_numbered_name("FFmpeg ", &used_names) } else { raw_name };
+        used_names.insert(name.clone());
+        let path = obj.get("path").and_then(Value::as_str).unwrap_or("");
+        entries.push(json!({"id": id, "name": name, "path": path}));
+    }
+    Value::Array(entries)
 }
 fn default_profile() -> Value {
+    let presets = default_presets();
     json!({
-      "has_subtitle_mode":true,"source_dir_with_sub":"","output_dir_with_sub":"","source_dir_no_sub":"","output_dir_no_sub":"","source_temp":"","sub_dir":"","sub_sc":"","sub_tc":"","out_sc":"","out_tc":"","source_no_sub":"","out_no_sub":"","last_ep":"01","last_ep_no_sub":"01","selected_hw_with_sub":"CPU","selected_codec_with_sub":"X264","selected_hw_no_sub":"CPU","selected_codec_no_sub":"X264","param_matrix_with_sub":default_matrix(),"param_matrix_no_sub":default_matrix(),
+      "has_subtitle_mode":true,"source_dir_with_sub":"","output_dir_with_sub":"","source_dir_no_sub":"","output_dir_no_sub":"","source_temp":"","sub_dir":"","sub_sc":"","sub_tc":"","out_sc":"","out_tc":"","source_no_sub":"","out_no_sub":"","last_ep":"01","last_ep_no_sub":"01","selected_preset_with_sub":"preset-1","selected_preset_no_sub":"preset-1","encode_presets_with_sub":presets,"encode_presets_no_sub":default_presets(),
       "extract_source_dir":"","extract_source_name":"","extract_output_dir":"","extract_output_name":"","extract_ep":"01","extract_chapter_file":"","extract_no_subs":false,"extract_no_fonts":false,"extract_no_chapters":false,"extract_keep_only_av":false,"extract_remove_names":false,
       "subset_sub_dir":"","subset_font_dir":"","subset_ep":"01","subset_sub_sc":"<ep>.zh-hans.ass","subset_sub_tc":"<ep>.zh-hant.ass","mux_video_dir":"","mux_video_name":"","mux_subset_dir":"","mux_output_dir":"","mux_output_name":"","mux_ep":"01","mux_sub_sc":"<ep>.zh-hans.ass","mux_sub_sc_name":"简体中文&日语","mux_sub_sc_default":true,"mux_sub_tc":"<ep>.zh-hant.ass","mux_sub_tc_name":"繁體中文&日語","mux_sub_tc_default":false,"mux_suffix":"[V2]"
     })
 }
-fn default_settings() -> Value { json!({"base_path":"","use_sub_folder":true,"folder_name":"ffmpeg smzase","theme_mode":"light","font_family":"","use_native_font_rendering":true,"param_height_filter":40,"param_height_crf":100,"param_height_two_pass":88,"mkvmerge_path":"","assfontsubset_path":"","auto_ep_encode":true,"auto_ep_mux":true,"ep_not_shared":true,"close_behavior":"tray","last_workflow":"encode","default_params_matrix":default_matrix()}) }
+fn default_settings() -> Value {
+    json!({"base_path":"","use_sub_folder":true,"folder_name":"ffmpeg smzase","theme_mode":"light","font_family":"","use_native_font_rendering":true,"param_height_filter":40,"param_height_crf":100,"param_height_two_pass":88,"mkvmerge_path":"","assfontsubset_path":"","vspipe_path":"","ffmpeg_paths":[],"auto_ep_encode":true,"auto_ep_mux":true,"ep_not_shared":true,"close_behavior":"tray","last_workflow":"encode","default_encode_presets":default_presets()})
+}
+fn normalize_settings(raw: Value) -> Value {
+    let has_new_presets = raw.get("default_encode_presets").map(Value::is_array).unwrap_or(false);
+    let legacy_matrix = raw.get("default_params_matrix").cloned();
+    let mut settings = merge_defaults(default_settings(), raw);
+    let presets = if has_new_presets {
+        normalize_preset_list(settings.get("default_encode_presets"))
+    } else if let Some(matrix) = legacy_matrix.as_ref() {
+        migrate_legacy_matrix(Some(matrix), "CPU", "X264").0
+    } else {
+        default_presets()
+    };
+    settings["default_encode_presets"] = Value::Array(presets);
+    if settings.get("vspipe_path").and_then(Value::as_str).is_none() {
+        settings["vspipe_path"] = json!("");
+    }
+    settings["ffmpeg_paths"] = normalize_ffmpeg_paths(settings.get("ffmpeg_paths"));
+    if let Some(obj) = settings.as_object_mut() {
+        obj.remove("default_params_matrix");
+    }
+    settings
+}
+fn legacy_source_matrix(profile: &Value, suffix: &str) -> Option<Value> {
+    if let Some(matrix) = profile.get(&format!("param_matrix_{suffix}")).filter(|v| v.is_object()) {
+        return Some(matrix.clone());
+    }
+    if let Some(matrix) = profile.get("param_matrix").filter(|v| v.is_object()) {
+        return Some(matrix.clone());
+    }
+    if profile.get("params_crf").is_some()
+        || profile.get("params_pass1").is_some()
+        || profile.get("params_pass2").is_some()
+        || profile.get("enable_2pass").is_some()
+    {
+        return Some(json!({
+            "CPU": {
+                "X264": {
+                    "crf": profile.get("params_crf").cloned().unwrap_or(json!("")),
+                    "pass1": profile.get("params_pass1").cloned().unwrap_or(json!("")),
+                    "pass2": profile.get("params_pass2").cloned().unwrap_or(json!("")),
+                    "enable_2pass": profile.get("enable_2pass").cloned().unwrap_or(json!(false))
+                }
+            }
+        }));
+    }
+    None
+}
 fn merge_profile_defaults(profile: &mut Value) {
     let defaults = default_profile();
     for suffix in ["with_sub", "no_sub"] {
-        for selector in ["hw", "codec"] {
-            let key = format!("selected_{selector}_{suffix}");
-            if profile.get(&key).is_none() {
-                let legacy = format!("selected_{selector}");
-                profile[&key] = profile.get(&legacy).cloned().unwrap_or_else(|| json!(if selector == "hw" { "CPU" } else { "X264" }));
-            }
+        let presets_key = format!("encode_presets_{suffix}");
+        let selected_key = format!("selected_preset_{suffix}");
+        if profile.get(&presets_key).map(Value::is_array).unwrap_or(false) {
+            let presets = normalize_preset_list(profile.get(&presets_key));
+            let wanted = profile.get(&selected_key).and_then(Value::as_str).unwrap_or("");
+            let selected = if presets.iter().any(|p| p.get("id").and_then(Value::as_str) == Some(wanted)) {
+                wanted.to_string()
+            } else {
+                presets[0].get("id").and_then(Value::as_str).unwrap_or("preset-1").to_string()
+            };
+            profile[&presets_key] = Value::Array(presets);
+            profile[&selected_key] = json!(selected);
+        } else {
+            let hw = profile.get(&format!("selected_hw_{suffix}")).or_else(|| profile.get("selected_hw")).and_then(Value::as_str).unwrap_or("CPU").to_string();
+            let codec = profile.get(&format!("selected_codec_{suffix}")).or_else(|| profile.get("selected_codec")).and_then(Value::as_str).unwrap_or("X264").to_string();
+            let source_matrix = legacy_source_matrix(profile, suffix);
+            let (presets, selected) = migrate_legacy_matrix(source_matrix.as_ref(), &hw, &codec);
+            profile[&presets_key] = Value::Array(presets);
+            profile[&selected_key] = json!(selected);
         }
         let enabled = format!("suffix_enabled_{suffix}");
         let text = format!("suffix_{suffix}");
@@ -78,27 +289,9 @@ fn merge_profile_defaults(profile: &mut Value) {
     }
     if profile.get("last_ep_no_sub").is_none() { profile["last_ep_no_sub"] = profile.get("last_ep").cloned().unwrap_or(json!("01")); }
     if profile.get("mux_suffix_enabled").is_none() { profile["mux_suffix_enabled"] = json!(false); }
-    if profile.get("param_matrix_with_sub").is_none() {
-        if let Some(old) = profile.get("param_matrix").cloned() {
-            profile["param_matrix_with_sub"] = old.clone();
-            profile["param_matrix_no_sub"] = old;
-        } else {
-            let mut matrix = default_matrix();
-            if let Some(cpu_x264) = matrix.get_mut("CPU").and_then(|x| x.get_mut("X264")) {
-                cpu_x264["crf"] = profile.get("params_crf").cloned().unwrap_or(json!(""));
-                cpu_x264["pass1"] = profile.get("params_pass1").cloned().unwrap_or(json!(""));
-                cpu_x264["pass2"] = profile.get("params_pass2").cloned().unwrap_or(json!(""));
-                cpu_x264["enable_2pass"] = profile.get("enable_2pass").cloned().unwrap_or(json!(false));
-            }
-            profile["param_matrix_with_sub"] = matrix.clone();
-            profile["param_matrix_no_sub"] = matrix;
-        }
-    }
     if let (Some(target), Some(source)) = (profile.as_object_mut(), defaults.as_object()) {
         for (key, value) in source { target.entry(key.clone()).or_insert_with(|| value.clone()); }
-    }
-    for matrix_key in ["param_matrix_with_sub", "param_matrix_no_sub"] {
-        normalize_matrix(&mut profile[matrix_key]);
+        for legacy_key in LEGACY_PROFILE_KEYS { target.remove(legacy_key); }
     }
     if s(profile, "source_dir_with_sub").is_empty() { profile["source_dir_with_sub"] = profile.get("source_dir").cloned().unwrap_or(json!("")); }
     if s(profile, "source_dir_no_sub").is_empty() { profile["source_dir_no_sub"] = profile.get("source_dir").cloned().unwrap_or(json!("")); }
@@ -145,12 +338,12 @@ fn normalize_profile_groups(profiles: &Value, stored: Value, stored_order: Value
 
 #[tauri::command]
 fn load_state() -> Value {
-    let fallback = default_settings();
     let initial_path = startup_dir().join("app_settings.json");
-    let settings = merge_defaults(fallback, read_json(&initial_path, read_json(Path::new("app_settings.json"), json!({}))));
-    let dir = config_dir(&settings); let _ = fs::create_dir_all(&dir);
-    let mut settings = merge_defaults(settings, read_json(&dir.join("app_settings.json"), json!({})));
-    normalize_matrix(&mut settings["default_params_matrix"]);
+    let raw_initial = read_json(&initial_path, read_json(Path::new("app_settings.json"), json!({})));
+    let locator = merge_defaults(default_settings(), raw_initial.clone());
+    let dir = config_dir(&locator); let _ = fs::create_dir_all(&dir);
+    let raw_merged = merge_defaults(raw_initial, read_json(&dir.join("app_settings.json"), json!({})));
+    let settings = normalize_settings(raw_merged);
     let profiles = normalize_profiles(read_json(&dir.join("profiles.json"), json!({})));
     let order = normalize_profile_order(&profiles, read_json(&dir.join("profile_order.json"), json!([])));
     let (groups, group_order) = normalize_profile_groups(&profiles, read_json(&dir.join("profile_groups.json"), json!({})), read_json(&dir.join("profile_group_order.json"), json!([])));
@@ -196,7 +389,17 @@ fn resolve_file(directory: &str, template: &str, ep: &str) -> Option<String> {
     fs::read_dir(dir).ok()?.filter_map(Result::ok).find_map(|entry| { let f = entry.file_name().to_string_lossy().into_owned(); re.is_match(&f).then(|| entry.path().to_string_lossy().into_owned()) })
 }
 fn param_set(profile: &Value, task_type: &str) -> Value {
-    let suffix = if task_type == "NO_SUB" { "no_sub" } else { "with_sub" }; let hw = profile.get(&format!("selected_hw_{suffix}")).and_then(Value::as_str).unwrap_or("CPU"); let codec = profile.get(&format!("selected_codec_{suffix}")).and_then(Value::as_str).unwrap_or("X264"); profile.get(&format!("param_matrix_{suffix}")).and_then(|m| m.get(hw)).and_then(|m| m.get(codec)).cloned().unwrap_or_else(empty_params)
+    let suffix = if task_type == "NO_SUB" { "no_sub" } else { "with_sub" };
+    if let Some(presets) = profile.get(&format!("encode_presets_{suffix}")).and_then(Value::as_array) {
+        let wanted = profile.get(&format!("selected_preset_{suffix}")).and_then(Value::as_str).unwrap_or("");
+        let found = presets.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(wanted)).or_else(|| presets.first());
+        return normalize_params(found);
+    }
+    let hw = profile.get(&format!("selected_hw_{suffix}")).or_else(|| profile.get("selected_hw")).and_then(Value::as_str).unwrap_or("CPU");
+    let codec = profile.get(&format!("selected_codec_{suffix}")).or_else(|| profile.get("selected_codec")).and_then(Value::as_str).unwrap_or("X264");
+    let legacy = legacy_source_matrix(profile, suffix);
+    let cell = legacy.as_ref().and_then(|m| m.get(hw)).and_then(|m| m.get(codec));
+    normalize_params(cell)
 }
 fn param_text(params: &Value, key: &str) -> String { params.get(key).and_then(Value::as_str).unwrap_or("").replace(['\n','\r'], " ").trim().to_string() }
 fn pass_params(params: &str, pass: usize, passlog: &str) -> String {
@@ -260,9 +463,16 @@ fn find_closing_quote(input: &str) -> Option<usize> {
     None
 }
 fn build_encode_filter(raw_filter: &str, ep: &str, sub_name: Option<&str>) -> Result<String, String> {
+    build_encode_filter_with_options(raw_filter, ep, sub_name, true)
+}
+fn build_encode_filter_with_options(raw_filter: &str, ep: &str, sub_name: Option<&str>, auto_append_sub: bool) -> Result<String, String> {
     let filter = replace_ep(raw_filter.trim(), ep);
     if filter.is_empty() {
-        return Ok(sub_name.map(|name| format!(" -vf \"subtitles='{}'\"", escape_sub_for_filter(name))).unwrap_or_default());
+        return Ok(if auto_append_sub {
+            sub_name.map(|name| format!(" -vf \"subtitles='{}'\"", escape_sub_for_filter(name))).unwrap_or_default()
+        } else {
+            String::new()
+        });
     }
     let has_sub_placeholder = filter.contains("<sub>");
     if sub_name.is_none() && has_sub_placeholder {
@@ -277,7 +487,7 @@ fn build_encode_filter(raw_filter: &str, ep: &str, sub_name: Option<&str>) -> Re
             if has_sub_placeholder {
                 return Ok(format!(" {}", replace_sub_placeholder(&filter, name)));
             }
-            if is_complex {
+            if is_complex || !auto_append_sub {
                 return Ok(format!(" {filter}"));
             }
             if rest.starts_with('"') {
@@ -296,21 +506,111 @@ fn build_encode_filter(raw_filter: &str, ep: &str, sub_name: Option<&str>) -> Re
     }
     let chain = match sub_name {
         Some(name) if has_sub_placeholder => replace_sub_placeholder(&filter, name),
-        Some(name) => append_default_sub_filter(&filter, name),
-        None => filter,
+        Some(name) if auto_append_sub => append_default_sub_filter(&filter, name),
+        _ => filter,
     };
     Ok(format!(" -vf {}", quote(chain)))
 }
+fn replace_vs_placeholders(input: &str, src: &str, ep: &str, sub_name: Option<&str>, sub_path: Option<&str>) -> Result<String, String> {
+    let flat = input.replace(['\n', '\r'], " ");
+    let trimmed = flat.trim();
+    if trimmed.contains("<sub>") && sub_name.is_none() {
+        return Err("无字幕模式不支持 <sub> 占位符，请调整 VapourSynth 参数".into());
+    }
+    if trimmed.contains("<sub_path>") && sub_path.is_none() {
+        return Err("无字幕模式不支持 <sub_path> 占位符，请调整 VapourSynth 参数".into());
+    }
+    let mut out = trimmed.replace("<src>", src).replace("<ep>", ep);
+    if let Some(name) = sub_name { out = out.replace("<sub>", name); }
+    if let Some(path) = sub_path { out = out.replace("<sub_path>", path); }
+    Ok(out)
+}
+fn write_temp_vpy(work: &str, task_id: &str, script: &str) -> Result<String, String> {
+    let base_dir = if !work.is_empty() && Path::new(work).is_dir() {
+        PathBuf::from(work)
+    } else {
+        std::env::temp_dir()
+    };
+    let safe_id: String = task_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(32).collect();
+    let seq = TEMP_VPY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let name = format!(".ffmuxify-vs-{}-{}-{seq}.vpy", if safe_id.is_empty() { "task" } else { &safe_id }, stamp);
+    let path = base_dir.join(name);
+    fs::write(&path, script.as_bytes()).map_err(|e| format!("无法写入临时 VapourSynth 脚本: {e}"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+fn resolve_vs_ffmpeg(profile: &Value) -> Result<String, String> {
+    if b(profile, "vs_ffmpeg_missing", false) {
+        return Err("所选 FFmpeg 路径配置已不存在，请在 VapourSynth 设置中重新选择".into());
+    }
+    let custom = s(profile, "vs_ffmpeg_path");
+    let trimmed = custom.trim();
+    if trimmed.is_empty() {
+        return Ok("ffmpeg".to_string());
+    }
+    let label = s(profile, "vs_ffmpeg_name");
+    let display = if label.trim().is_empty() { "ffmpeg.exe".to_string() } else { format!("FFmpeg ({})", label.trim()) };
+    require_tool(trimmed, &display)?;
+    Ok(quote(trimmed))
+}
 fn encode_commands(task: &Value) -> Result<(Vec<String>, String, String, Vec<String>), String> {
-    let profile = task.get("profile").ok_or("missing profile")?; let ep = task.get("ep").and_then(Value::as_str).unwrap_or("01"); let kind = task.get("type").and_then(Value::as_str).unwrap_or("NO_SUB"); let suffix = task.get("suffix").and_then(Value::as_str).unwrap_or("").to_string();
+    let profile = task.get("profile").ok_or("missing profile")?; let ep = task.get("ep").and_then(Value::as_str).unwrap_or("01"); let kind = task.get("type").and_then(Value::as_str).unwrap_or("NO_SUB"); let suffix = task.get("suffix").and_then(Value::as_str).unwrap_or("").to_string(); let task_id = task.get("id").and_then(Value::as_str).unwrap_or("task");
     let (src_dir, out_dir, src_t, out_t, sub) = match kind { "NO_SUB" => (s(profile,"source_dir_no_sub"),s(profile,"output_dir_no_sub"),s(profile,"source_no_sub"),s(profile,"out_no_sub"),None), "SC" => (s(profile,"source_dir_with_sub"),s(profile,"output_dir_with_sub"),s(profile,"source_temp"),s(profile,"out_sc"),Some((s(profile,"sub_dir"),s(profile,"sub_sc")))), _ => (s(profile,"source_dir_with_sub"),s(profile,"output_dir_with_sub"),s(profile,"source_temp"),s(profile,"out_tc"),Some((s(profile,"sub_dir"),s(profile,"sub_tc")))) };
     let src = resolve_file(&src_dir, &src_t, ep).ok_or_else(|| format!("❌ 文件缺失: {}", replace_ep(&src_t,ep)))?; let sub_file = sub.as_ref().and_then(|(dir,t)| resolve_file(dir,t,ep)); if kind != "NO_SUB" && sub_file.is_none() { return Err(format!("❌ 字幕文件缺失: {}", replace_ep(&sub.as_ref().unwrap().1,ep))); }
     let mut output_name = replace_ep(&out_t,ep); if !suffix.is_empty() { let p = Path::new(&output_name); let stem = p.file_stem().and_then(|x|x.to_str()).unwrap_or(&output_name); let ext = p.extension().and_then(|x|x.to_str()).map(|x| format!(".{x}")).unwrap_or_default(); output_name = format!("{stem}{suffix}{ext}"); } if output_name.is_empty() { output_name = format!("output_{ep}.mp4"); }
     let output = Path::new(&out_dir).join(output_name).to_string_lossy().into_owned(); let params = param_set(profile,kind); let two = b(&params,"enable_2pass",false); let (p1,p2,crf) = (param_text(&params,"pass1"),param_text(&params,"pass2"),param_text(&params,"crf")); let work = sub.as_ref().map(|x| x.0.clone()).unwrap_or_else(|| out_dir.clone()); let passlog = Path::new(&work).join("ffmpeg2pass").to_string_lossy().into_owned();
     let sub_name = sub_file.as_ref().and_then(|p| Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned());
-    let filter = build_encode_filter(&param_text(&params, "filter"), ep, sub_name.as_deref())?; let mut commands = Vec::new();
-    if two { let a = pass_params(&p1, 1, &passlog); let b2 = pass_params(&p2, 2, &passlog); commands.push(format!("ffmpeg -y -i \"{src}\"{filter} {a}")); commands.push(format!("ffmpeg -y -i \"{src}\"{filter} {b2} \"{output}\"")); } else { commands.push(format!("ffmpeg -y -i \"{src}\"{filter} {crf} \"{output}\"")); }
-    let temps = if two { vec![format!("{passlog}-0.log"),format!("{passlog}-0.log.mbtree")] } else { vec![] }; Ok((commands,work,output,temps))
+    let vs = normalize_vapoursynth(params.get("vapoursynth"));
+    let mut temps = if two { vec![format!("{passlog}-0.log"),format!("{passlog}-0.log.mbtree")] } else { vec![] };
+    let mut commands = Vec::new();
+    if b(&vs, "enabled", false) {
+        let vspipe = s(profile, "vspipe_path");
+        require_tool(vspipe.trim(), "VapourSynth (VSPipe.exe)")?;
+        let ffmpeg_bin = resolve_vs_ffmpeg(profile)?;
+        let raw_vs_args = vs.get("vspipe_args").and_then(Value::as_str).unwrap_or(DEFAULT_VSPIPE_ARGS);
+        let raw_ff_in = vs.get("ffmpeg_input_args").and_then(Value::as_str).unwrap_or(DEFAULT_VS_FFMPEG_INPUT_ARGS);
+        let vs_handles_sub = raw_vs_args.contains("<sub>") || raw_vs_args.contains("<sub_path>") || raw_ff_in.contains("<sub>") || raw_ff_in.contains("<sub_path>");
+        let vs_args = replace_vs_placeholders(raw_vs_args, &src, ep, sub_name.as_deref(), sub_file.as_deref())?;
+        let ff_in = replace_vs_placeholders(raw_ff_in, &src, ep, sub_name.as_deref(), sub_file.as_deref())?;
+        let filter = build_encode_filter_with_options(&param_text(&params, "filter"), ep, sub_name.as_deref(), !vs_handles_sub)?;
+        let vpy_target = if vs.get("mode").and_then(Value::as_str) == Some("inline") {
+            let script = vs.get("vpy_script").and_then(Value::as_str).unwrap_or("");
+            if script.trim().is_empty() { return Err("请先填写 VapourSynth 脚本内容".into()); }
+            let temp_path = write_temp_vpy(&work, task_id, script)?;
+            temps.push(temp_path.clone());
+            temp_path
+        } else {
+            let raw_vpy = vs.get("vpy_path").and_then(Value::as_str).unwrap_or("").trim();
+            if raw_vpy.is_empty() { return Err("请先选择 VapourSynth (.vpy) 脚本文件".into()); }
+            let resolved_vpy = replace_ep(raw_vpy, ep);
+            let candidate = Path::new(&resolved_vpy);
+            let full = if candidate.is_absolute() { candidate.to_path_buf() } else { Path::new(&work).join(candidate) };
+            if !full.is_file() { return Err(format!("❌ VapourSynth 脚本不存在: {resolved_vpy}")); }
+            resolved_vpy
+        };
+        let vspipe_part = if vs_args.is_empty() {
+            format!("{} {} -", quote(vspipe.trim()), quote(&vpy_target))
+        } else {
+            format!("{} {vs_args} {} -", quote(vspipe.trim()), quote(&vpy_target))
+        };
+        let ff_prefix = if ff_in.is_empty() {
+            format!("{ffmpeg_bin} -y")
+        } else {
+            format!("{ffmpeg_bin} -y {ff_in}")
+        };
+        if two {
+            let a = pass_params(&p1, 1, &passlog);
+            let b2 = pass_params(&p2, 2, &passlog);
+            commands.push(format!("{vspipe_part} | {ff_prefix}{filter} {a}"));
+            commands.push(format!("{vspipe_part} | {ff_prefix}{filter} {b2} \"{output}\""));
+        } else {
+            commands.push(format!("{vspipe_part} | {ff_prefix}{filter} {crf} \"{output}\""));
+        }
+    } else {
+        let filter = build_encode_filter(&param_text(&params, "filter"), ep, sub_name.as_deref())?;
+        if two { let a = pass_params(&p1, 1, &passlog); let b2 = pass_params(&p2, 2, &passlog); commands.push(format!("ffmpeg -y -i \"{src}\"{filter} {a}")); commands.push(format!("ffmpeg -y -i \"{src}\"{filter} {b2} \"{output}\"")); } else { commands.push(format!("ffmpeg -y -i \"{src}\"{filter} {crf} \"{output}\"")); }
+    }
+    Ok((commands,work,output,temps))
 }
 fn quote(value: impl AsRef<str>) -> String { format!("\"{}\"", value.as_ref().replace('"', "\\\"")) }
 fn require_tool(path: &str, label: &str) -> Result<(), String> {
@@ -481,7 +781,10 @@ fn run_task(app: AppHandle, task: Value) -> Result<String, String> {
     };
     let id = task.get("id").and_then(Value::as_str).unwrap_or("task").to_string();
     let event_id = id.clone();
-    if runner.running.swap(true, Ordering::SeqCst) { return Err("当前工作区已有任务正在运行".into()); }
+    if runner.running.swap(true, Ordering::SeqCst) {
+        for temp in temps { let _ = fs::remove_file(temp); }
+        return Err("当前工作区已有任务正在运行".into());
+    }
     runner.stop_requested.store(false, Ordering::SeqCst);
     thread::spawn(move || {
         let started = Instant::now();
@@ -687,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_two_pass_encode_commands_with_legacy_defaults() {
+    fn builds_two_pass_encode_commands_with_presets_and_legacy_fallback() {
         let dir = temp_dir("encode");
         let source = dir.join("source-01.mkv");
         fs::write(&source, b"").unwrap();
@@ -696,13 +999,30 @@ mod tests {
         profile["output_dir_no_sub"] = json!(dir.to_string_lossy());
         profile["source_no_sub"] = json!("source-<ep>.mkv");
         profile["out_no_sub"] = json!("result-<ep>.mp4");
-        profile["param_matrix_no_sub"]["CPU"]["X264"] = json!({"crf":"-c:v libx264 -crf 18","pass1":"-c:v libx264 -f null NUL","pass2":"-c:v libx264 -b:v 4M","enable_2pass":true});
+        profile["encode_presets_no_sub"][0]["crf"] = json!("-c:v libx264 -crf 18");
+        profile["encode_presets_no_sub"][0]["pass1"] = json!("-c:v libx264 -f null NUL");
+        profile["encode_presets_no_sub"][0]["pass2"] = json!("-c:v libx264 -b:v 4M");
+        profile["encode_presets_no_sub"][0]["enable_2pass"] = json!(true);
         let task = json!({"type":"NO_SUB","ep":"01","profile":profile,"suffix":""});
         let (commands, _, output, _) = encode_commands(&task).unwrap();
         assert_eq!(commands.len(), 2);
         assert!(commands[0].contains("-pass 1"));
         assert!(commands[1].contains("-pass 2"));
         assert!(output.ends_with("result-01.mp4"));
+
+        // Direct legacy snapshot without encode_presets_* still works.
+        let legacy = json!({
+            "source_dir_no_sub": dir.to_string_lossy(),
+            "output_dir_no_sub": dir.to_string_lossy(),
+            "source_no_sub": "source-<ep>.mkv",
+            "out_no_sub": "legacy-<ep>.mp4",
+            "selected_hw_no_sub": "NVENC",
+            "selected_codec_no_sub": "X265",
+            "param_matrix_no_sub": {"NVENC":{"X265":{"crf":"-c:v hevc_nvenc -cq 20","enable_2pass":false}}}
+        });
+        let (legacy_cmds, _, _, _) = encode_commands(&json!({"type":"NO_SUB","ep":"01","profile":legacy,"suffix":""})).unwrap();
+        assert_eq!(legacy_cmds.len(), 1);
+        assert!(legacy_cmds[0].contains("-c:v hevc_nvenc -cq 20"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -718,10 +1038,14 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_shell_preserves_quoted_arguments() {
+    fn windows_shell_preserves_quoted_arguments_and_pipes() {
         let output = shell_command(r#"echo "folder with spaces\source.mkv""#).output().unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), r#""folder with spaces\source.mkv""#);
+
+        let piped = shell_command(r#"cmd /C "echo hello-pipe" | findstr /C:"hello-pipe""#).output().unwrap();
+        assert!(piped.status.success());
+        assert_eq!(String::from_utf8_lossy(&piped.stdout).trim(), "hello-pipe");
     }
 
     #[test]
@@ -733,16 +1057,68 @@ mod tests {
     }
 
     #[test]
-    fn legacy_migration_keeps_encoder_episode_and_suffix_defaults() {
-        let mut profile = json!({"selected_hw":"NVENC","selected_codec":"AV1","last_ep":"07","param_matrix":{"NVENC":{"AV1":{"crf":"-cq 20"}}}});
+    fn legacy_migration_keeps_non_empty_presets_and_removes_blank_matrix() {
+        let mut profile = json!({
+            "selected_hw": "NVENC",
+            "selected_codec": "AV1",
+            "last_ep": "07",
+            "param_matrix": {
+                "CPU": {
+                    "X264": {"crf": "-c:v libx264 -crf 19"},
+                    "X265": {"crf": "   ", "pass1": "", "pass2": "", "filter": "", "enable_2pass": true}
+                },
+                "NVENC": {
+                    "AV1": {"crf": "-cq 20"}
+                },
+                "QSV": {
+                    "X264": {}
+                }
+            }
+        });
         merge_profile_defaults(&mut profile);
-        assert_eq!(profile["selected_hw_no_sub"], "NVENC");
-        assert_eq!(profile["selected_codec_with_sub"], "AV1");
         assert_eq!(profile["last_ep_no_sub"], "07");
         assert_eq!(profile["mux_suffix_enabled"], false);
-        assert_eq!(profile["param_matrix_with_sub"]["NVENC"]["AV1"]["crf"], "-cq 20");
-        assert_eq!(profile["param_matrix_with_sub"]["NVENC"]["AV1"]["filter"], "");
-        assert_eq!(profile["param_matrix_no_sub"]["CPU"]["X264"]["filter"], "");
+        for key in LEGACY_PROFILE_KEYS {
+            assert!(profile.get(key).is_none(), "legacy key {key} should be removed");
+        }
+        let with_sub = profile["encode_presets_with_sub"].as_array().unwrap();
+        assert_eq!(with_sub.len(), 2);
+        assert_eq!(with_sub[0]["name"], "CPU X264");
+        assert_eq!(with_sub[0]["crf"], "-c:v libx264 -crf 19");
+        assert_eq!(with_sub[0]["filter"], "");
+        assert_eq!(with_sub[0]["vapoursynth"]["enabled"], false);
+        assert_eq!(with_sub[1]["name"], "NVENC AV1");
+        assert_eq!(with_sub[1]["crf"], "-cq 20");
+        assert_eq!(profile["selected_preset_with_sub"], with_sub[1]["id"]);
+        assert_eq!(profile["selected_preset_no_sub"], profile["encode_presets_no_sub"][1]["id"]);
+
+        // All-blank legacy matrix collapses to a single default "配置1".
+        let mut blank = json!({
+            "param_matrix_with_sub": {"CPU": {"X264": {"crf": "", "pass1": "  "}}},
+            "param_matrix_no_sub": {}
+        });
+        merge_profile_defaults(&mut blank);
+        assert_eq!(blank["encode_presets_with_sub"].as_array().unwrap().len(), 1);
+        assert_eq!(blank["encode_presets_with_sub"][0]["name"], "配置1");
+        assert_eq!(blank["encode_presets_no_sub"][0]["name"], "配置1");
+
+        // Ultra-legacy flat params_crf migrates into CPU X264.
+        let mut flat = json!({"params_crf": "-c:v libx264 -crf 21", "enable_2pass": false});
+        merge_profile_defaults(&mut flat);
+        assert_eq!(flat["encode_presets_with_sub"][0]["name"], "CPU X264");
+        assert_eq!(flat["encode_presets_with_sub"][0]["crf"], "-c:v libx264 -crf 21");
+
+        // Legacy settings default_params_matrix migrates non-empty entries and drops old key.
+        let settings = normalize_settings(json!({
+            "default_params_matrix": {
+                "CPU": {"X265": {"crf": "-c:v libx265 -crf 18"}, "X264": {"crf": ""}}
+            }
+        }));
+        assert!(settings.get("default_params_matrix").is_none());
+        let defaults = settings["default_encode_presets"].as_array().unwrap();
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0]["name"], "CPU X265");
+        assert_eq!(defaults[0]["crf"], "-c:v libx265 -crf 18");
     }
 
     #[test]
@@ -808,12 +1184,15 @@ mod tests {
         profile["sub_tc"] = json!("<ep>.zh-hant.ass");
         profile["out_sc"] = json!("out-<ep>-sc.mp4");
         profile["out_tc"] = json!("out-<ep>-tc.mp4");
-        profile["param_matrix_with_sub"]["CPU"]["X264"] = json!({
+        profile["encode_presets_with_sub"][0] = json!({
+            "id": "preset-1",
+            "name": "配置1",
             "filter": "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,ass='<sub>'",
             "crf": "-c:v libx264 -crf 18",
             "pass1": "-c:v libx264 -b:v 4M -an -f null NUL",
             "pass2": "-c:v libx264 -b:v 4M",
-            "enable_2pass": true
+            "enable_2pass": true,
+            "vapoursynth": default_vapoursynth()
         });
         let (sc_cmds, _, _, _) = encode_commands(&json!({"type":"SC","ep":"02","profile":profile,"suffix":""})).unwrap();
         assert_eq!(sc_cmds.len(), 2);
@@ -823,6 +1202,130 @@ mod tests {
         let (tc_cmds, _, _, _) = encode_commands(&json!({"type":"TC","ep":"02","profile":profile,"suffix":""})).unwrap();
         assert!(tc_cmds[0].contains("ass='02.zh-hant.ass'"));
         assert!(tc_cmds[1].contains("ass='02.zh-hant.ass'"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn builds_vapoursynth_encode_commands_for_file_inline_and_subtitles() {
+        let dir = temp_dir("vs");
+        let vspipe = dir.join("VSPipe.exe");
+        let ffmpeg = dir.join("ffmpeg-custom.exe");
+        let source = dir.join("input-01.mkv");
+        let vpy = dir.join("script-01.vpy");
+        let sub = dir.join("01.zh-hans.ass");
+        for path in [&vspipe, &ffmpeg, &source, &vpy, &sub] { fs::write(path, b"").unwrap(); }
+
+        let mut profile = default_profile();
+        profile["vspipe_path"] = json!(vspipe.to_string_lossy());
+        profile["vs_ffmpeg_path"] = json!(ffmpeg.to_string_lossy());
+        profile["vs_ffmpeg_name"] = json!("自定义 FFmpeg");
+        profile["source_dir_no_sub"] = json!(dir.to_string_lossy());
+        profile["output_dir_no_sub"] = json!(dir.to_string_lossy());
+        profile["source_no_sub"] = json!("input-<ep>.mkv");
+        profile["out_no_sub"] = json!("output-<ep>.mkv");
+        profile["encode_presets_no_sub"][0] = json!({
+            "id": "preset-1",
+            "name": "VS x265",
+            "filter": "",
+            "crf": "-c:v libx265 -crf 18",
+            "pass1": "-c:v libx265 -b:v 4M -an -f null NUL",
+            "pass2": "-c:v libx265 -b:v 4M -c:a copy",
+            "enable_2pass": false,
+            "vapoursynth": {
+                "enabled": true,
+                "mode": "file",
+                "vpy_path": dir.join("script-<ep>.vpy").to_string_lossy(),
+                "vpy_script": "",
+                "vspipe_args": DEFAULT_VSPIPE_ARGS,
+                "ffmpeg_input_args": DEFAULT_VS_FFMPEG_INPUT_ARGS,
+                "ffmpeg_id": "ff-1"
+            }
+        });
+        let (cmds, _, output, temps) = encode_commands(&json!({"id":"t1","type":"NO_SUB","ep":"01","profile":profile,"suffix":""})).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert!(temps.is_empty());
+        assert_eq!(
+            cmds[0],
+            format!(
+                "\"{}\" -c y4m -a \"src={}\" \"{}\" - | \"{}\" -y -f yuv4mpegpipe -i - -i \"{}\" -map 0:v:0 -map 1:a:0 -map_chapters 1 -c:v libx265 -crf 18 \"{}\"",
+                vspipe.to_string_lossy(),
+                source.to_string_lossy(),
+                vpy.to_string_lossy(),
+                ffmpeg.to_string_lossy(),
+                source.to_string_lossy(),
+                output
+            )
+        );
+
+        // Missing selected ffmpeg entry is rejected cleanly.
+        let mut bad_ff = profile.clone();
+        bad_ff["vs_ffmpeg_missing"] = json!(true);
+        assert!(encode_commands(&json!({"id":"t2","type":"NO_SUB","ep":"01","profile":bad_ff,"suffix":""})).is_err());
+
+        // Missing vspipe path is rejected cleanly.
+        let mut bad_vs = profile.clone();
+        bad_vs["vspipe_path"] = json!("");
+        assert!(encode_commands(&json!({"id":"t3","type":"NO_SUB","ep":"01","profile":bad_vs,"suffix":""})).is_err());
+
+        // Inline script mode creates a temp .vpy and tracks it in temps for cleanup.
+        let mut inline = profile.clone();
+        inline["vs_ffmpeg_path"] = json!("");
+        inline["encode_presets_no_sub"][0]["enable_2pass"] = json!(true);
+        inline["encode_presets_no_sub"][0]["vapoursynth"]["mode"] = json!("inline");
+        inline["encode_presets_no_sub"][0]["vapoursynth"]["vpy_script"] = json!("import vapoursynth as vs\ncore = vs.core\n");
+        let (inline_cmds, _, _, inline_temps) = encode_commands(&json!({"id":"t4","type":"NO_SUB","ep":"01","profile":inline,"suffix":""})).unwrap();
+        assert_eq!(inline_cmds.len(), 2);
+        let temp_vpy = inline_temps.iter().find(|p| p.ends_with(".vpy")).expect("temp vpy tracked");
+        assert!(Path::new(temp_vpy).is_file());
+        assert_eq!(fs::read_to_string(temp_vpy).unwrap(), "import vapoursynth as vs\ncore = vs.core\n");
+        assert!(inline_cmds[0].contains("| ffmpeg -y "));
+        assert!(inline_cmds[0].contains(temp_vpy));
+        assert!(inline_cmds[1].contains(temp_vpy));
+
+        // <sub> in NO_SUB vspipe_args is rejected.
+        let mut bad_sub = profile.clone();
+        bad_sub["encode_presets_no_sub"][0]["vapoursynth"]["vspipe_args"] = json!("-c y4m -a \"sub=<sub_path>\"");
+        assert!(encode_commands(&json!({"id":"t5","type":"NO_SUB","ep":"01","profile":bad_sub,"suffix":""})).is_err());
+
+        // Subtitle mode: auto-appends subtitles when vspipe_args doesn't reference <sub>/<sub_path>.
+        profile["source_dir_with_sub"] = json!(dir.to_string_lossy());
+        profile["sub_dir"] = json!(dir.to_string_lossy());
+        profile["output_dir_with_sub"] = json!(dir.to_string_lossy());
+        profile["source_temp"] = json!("input-<ep>.mkv");
+        profile["sub_sc"] = json!("<ep>.zh-hans.ass");
+        profile["out_sc"] = json!("out-<ep>-sc.mkv");
+        profile["encode_presets_with_sub"][0] = json!({
+            "id": "preset-1",
+            "name": "配置1",
+            "filter": "setparams=color_primaries=bt709",
+            "crf": "-c:v libx265 -crf 18",
+            "pass1": "",
+            "pass2": "",
+            "enable_2pass": false,
+            "vapoursynth": {
+                "enabled": true,
+                "mode": "file",
+                "vpy_path": "script-<ep>.vpy",
+                "vpy_script": "",
+                "vspipe_args": DEFAULT_VSPIPE_ARGS,
+                "ffmpeg_input_args": DEFAULT_VS_FFMPEG_INPUT_ARGS,
+                "ffmpeg_id": ""
+            }
+        });
+        let (sc_auto, _, _, _) = encode_commands(&json!({"id":"t6","type":"SC","ep":"01","profile":profile,"suffix":""})).unwrap();
+        assert!(sc_auto[0].contains("-vf \"setparams=color_primaries=bt709,subtitles='01.zh-hans.ass'\""));
+
+        // Subtitle mode: skips auto-appending subtitles when vspipe_args passes <sub_path>.
+        profile["encode_presets_with_sub"][0]["vapoursynth"]["vspipe_args"] = json!("-c y4m -a \"src=<src>\" -a \"sub=<sub_path>\"");
+        let (sc_vs_sub, _, _, _) = encode_commands(&json!({"id":"t7","type":"SC","ep":"01","profile":profile,"suffix":""})).unwrap();
+        assert!(sc_vs_sub[0].contains(&format!("-a \"sub={}\"", sub.to_string_lossy())));
+        assert!(sc_vs_sub[0].contains("-vf \"setparams=color_primaries=bt709\""));
+        assert!(!sc_vs_sub[0].contains("subtitles="));
+
+        profile["encode_presets_with_sub"][0]["filter"] = json!("");
+        let (sc_vs_sub_empty, _, _, _) = encode_commands(&json!({"id":"t8","type":"SC","ep":"01","profile":profile,"suffix":""})).unwrap();
+        assert!(!sc_vs_sub_empty[0].contains("-vf"));
+
         fs::remove_dir_all(dir).unwrap();
     }
 

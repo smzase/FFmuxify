@@ -34,6 +34,10 @@ test("minimum window fits both workflows and both parameter modes", async ({ pag
   await page.getByLabel("Pass 2 参数", { exact: true }).fill("-c:v libx264 -preset slow -b:v 4M -c:a aac -b:a 192k");
   await noOverflow(page);
   await page.screenshot({ path: info.outputPath("encode-two-pass-min.png"), animations: "disabled" });
+  await page.getByLabel("启用 VapourSynth", { exact: true }).check();
+  await noOverflow(page);
+  await page.screenshot({ path: info.outputPath("encode-two-pass-vs-min.png"), animations: "disabled" });
+  await page.getByLabel("启用 VapourSynth", { exact: true }).uncheck();
   await page.getByRole("radio", { name: "封装", exact: true }).click();
   await noOverflow(page);
   await page.screenshot({ path: info.outputPath("mux-min.png"), animations: "disabled" });
@@ -65,24 +69,59 @@ test("light and dark layouts match the original panel structure", async ({ page 
   await expect(page.getByLabel("子集日志", { exact: true })).toBeVisible();
 });
 
-test("edits save immediately and hidden parameters keep their values", async ({ page }) => {
+test("edits save immediately, custom presets support CRUD and legacy selectors are gone", async ({ page }) => {
   await loaded(page);
+  for (const legacy of ["CPU", "QSV", "NVENC", "VCN", "X264", "X265", "X266", "AV1"]) {
+    await expect(page.getByRole("radio", { name: legacy, exact: true })).toHaveCount(0);
+  }
+  await expect(page.getByRole("radio", { name: "配置1", exact: true })).toHaveAttribute("data-state", "on");
+  await expect.poll(async () => (await page.locator(".preset-bar .segmented-indicator").boundingBox())?.width ?? 0).toBeGreaterThan(20);
+  await page.getByRole("radio", { name: "配置1", exact: true }).click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "删除配置" })).toHaveAttribute("data-disabled", "");
+  await page.keyboard.press("Escape");
+
   await page.getByLabel("源视频目录", { exact: true }).fill("D:\\视频\\Source");
   await page.getByLabel("视频滤镜", { exact: true }).fill("setparams=color_primaries=bt709,ass='<sub>'");
   await page.getByLabel("CRF / 单次参数", { exact: true }).fill("-c:v libx264 -crf 19");
   await page.getByLabel("启用 2-Pass Mode", { exact: true }).check();
   await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("setparams=color_primaries=bt709,ass='<sub>'");
   await page.getByLabel("Pass 1 参数", { exact: true }).fill("-b:v 4M -f null NUL");
-  await page.getByRole("radio", { name: "X265", exact: true }).click();
+
+  // Create preset via '+' with default name "配置2", duplicate check, then accept.
+  await page.getByRole("button", { name: "新建参数配置", exact: true }).click();
+  const presetInput = page.getByRole("textbox", { name: "参数配置名称" });
+  await expect(presetInput).toHaveValue("配置2");
+  await presetInput.fill("配置1");
+  await page.getByRole("button", { name: "创建", exact: true }).click();
+  await expect(page.getByRole("alert")).toHaveText("该参数配置名称已存在");
+  await presetInput.fill("配置2");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("radio", { name: "配置2", exact: true })).toHaveAttribute("data-state", "on");
   await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("");
   await page.getByLabel("视频滤镜", { exact: true }).fill("scale=1920:1080,ass='<sub>'");
-  await page.getByRole("radio", { name: "X264", exact: true }).click();
+
+  // Rename preset via right-click context menu.
+  await page.getByRole("radio", { name: "配置2", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "重命名" }).click();
+  await page.getByRole("textbox", { name: "参数配置名称" }).fill("高画质 x265");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("radio", { name: "高画质 x265", exact: true })).toHaveAttribute("data-state", "on");
+
+  await page.getByRole("radio", { name: "配置1", exact: true }).click();
   await page.reload();
   await expect(page.getByLabel("源视频目录", { exact: true })).toHaveValue("D:\\视频\\Source");
   await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("setparams=color_primaries=bt709,ass='<sub>'");
   await expect(page.getByLabel("Pass 1 参数", { exact: true })).toHaveValue("-b:v 4M -f null NUL");
   await page.getByLabel("启用 2-Pass Mode", { exact: true }).uncheck();
   await expect(page.getByLabel("CRF / 单次参数", { exact: true })).toHaveValue("-c:v libx264 -crf 19");
+
+  // Delete renamed preset via right-click context menu.
+  await page.getByRole("radio", { name: "高画质 x265", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除配置" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除配置" }).click();
+  await expect(page.getByRole("radio", { name: "高画质 x265", exact: true })).toHaveCount(0);
+
+  // Subtitle modes stay independent.
   await page.getByRole("radio", { name: "无字幕", exact: true }).click();
   await expect(page.getByLabel("源视频目录", { exact: true })).toHaveValue("");
   await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("");
@@ -94,22 +133,142 @@ test("edits save immediately and hidden parameters keep their values", async ({ 
   await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("scale=1280:-2");
 });
 
-test("default filter in settings populates new profiles and respects draft cancel", async ({ page }) => {
+test("legacy matrix in storage migrates non-empty entries and removes blank fields", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("ffmuxify-preview", JSON.stringify({
+      settings: {
+        theme_mode: "light",
+        default_params_matrix: {
+          CPU: { X264: { crf: "-c:v libx264 -crf 20" }, X265: { crf: "   " } },
+          NVENC: { AV1: { crf: "" } },
+        },
+      },
+      profiles: {
+        "旧配置": {
+          has_subtitle_mode: true,
+          selected_hw_with_sub: "NVENC",
+          selected_codec_with_sub: "AV1",
+          param_matrix_with_sub: {
+            CPU: { X264: { crf: "-c:v libx264 -crf 18" }, X265: { crf: "" } },
+            NVENC: { AV1: { crf: "-cq 22" } },
+          },
+          param_matrix_no_sub: {
+            CPU: { X264: { crf: "" } },
+          },
+        },
+      },
+      profile_order: ["旧配置"],
+      profile_groups: {},
+      profile_group_order: [],
+      config_dir: "Browser preview",
+    }));
+  });
+  await page.goto("/");
+  await expect(page.getByRole("radio", { name: "CPU X264", exact: true })).toBeVisible();
+  await expect(page.getByRole("radio", { name: "NVENC AV1", exact: true })).toHaveAttribute("data-state", "on");
+  await expect(page.getByRole("radio", { name: "CPU X265", exact: true })).toHaveCount(0);
+  await expect(page.getByLabel("CRF / 单次参数", { exact: true })).toHaveValue("-cq 22");
+  await page.getByRole("radio", { name: "无字幕", exact: true }).click();
+  await expect(page.getByRole("radio", { name: "配置1", exact: true })).toBeVisible();
+  const persisted = await page.evaluate(() => JSON.parse(localStorage.getItem("ffmuxify-preview") || "{}"));
+  expect(persisted.profiles["旧配置"].param_matrix_with_sub).toBeUndefined();
+  expect(persisted.profiles["旧配置"].selected_hw_with_sub).toBeUndefined();
+  expect(persisted.profiles["旧配置"].encode_presets_with_sub).toHaveLength(2);
+  expect(persisted.settings.default_params_matrix).toBeUndefined();
+  expect(persisted.settings.default_encode_presets).toHaveLength(1);
+  expect(persisted.settings.default_encode_presets[0].name).toBe("CPU X264");
+});
+
+test("default presets in settings populate new profiles and respect draft cancel", async ({ page }) => {
   await loaded(page);
   await page.getByRole("button", { name: "全局设置" }).click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByRole("button", { name: "CPU 默认参数" }).click();
+  await dialog.getByRole("button", { name: "默认参数", exact: true }).click();
   await dialog.getByLabel("视频滤镜", { exact: true }).fill("discard-filter");
   await dialog.getByRole("button", { name: "取消", exact: true }).click();
   await page.getByRole("button", { name: "全局设置" }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "CPU 默认参数" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "默认参数", exact: true }).click();
   await expect(page.getByRole("dialog").getByLabel("视频滤镜", { exact: true })).toHaveValue("");
   await page.getByRole("dialog").getByLabel("视频滤镜", { exact: true }).fill("setparams=color_primaries=bt709,ass='<sub>'");
-  await page.getByRole("dialog").getByRole("button", { name: "确定", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "新建参数配置", exact: true }).click();
+  await page.getByRole("textbox", { name: "参数配置名称" }).fill("备用预设");
+  await page.keyboard.press("Enter");
+  await page.getByRole("dialog", { name: "全局设置" }).getByLabel("CRF / 单次参数", { exact: true }).fill("-c:v libx265 -crf 20");
+  await page.getByRole("dialog", { name: "全局设置" }).getByRole("button", { name: "确定", exact: true }).click();
   await page.getByRole("button", { name: "新建配置" }).click();
   await page.getByRole("textbox", { name: "配置名称" }).fill("带默认滤镜");
   await page.keyboard.press("Enter");
   await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("setparams=color_primaries=bt709,ass='<sub>'");
+  await page.getByRole("radio", { name: "备用预设", exact: true }).click();
+  await expect(page.getByLabel("CRF / 单次参数", { exact: true })).toHaveValue("-c:v libx265 -crf 20");
+});
+
+test("VapourSynth toggle, dialog, inline script, and multiple FFmpeg paths work independently", async ({ page }, info) => {
+  await loaded(page);
+  // Configure VapourSynth path and two FFmpeg paths in global settings.
+  await page.getByRole("button", { name: "全局设置" }).click();
+  const settingsDialog = page.getByRole("dialog", { name: "全局设置" });
+  await settingsDialog.getByLabel("VapourSynth", { exact: true }).fill("D:/vapoursynth_portable_26H1p/VSPipe.exe");
+  await settingsDialog.getByRole("button", { name: "添加路径" }).click();
+  await settingsDialog.getByLabel("FFmpeg 名称 1", { exact: true }).fill("自定义 x265");
+  await settingsDialog.getByLabel("FFmpeg 路径 1", { exact: true }).fill("D:/ffmpeg/ffmpeg.exe");
+  await settingsDialog.getByRole("button", { name: "添加路径" }).click();
+  await settingsDialog.getByLabel("FFmpeg 名称 2", { exact: true }).fill("备用 FFmpeg");
+  await settingsDialog.getByLabel("FFmpeg 路径 2", { exact: true }).fill("D:/ffmpeg-alt/ffmpeg.exe");
+  await settingsDialog.getByLabel("VapourSynth", { exact: true }).scrollIntoViewIfNeeded();
+  await page.screenshot({ path: info.outputPath("settings-tools-light.png"), animations: "disabled" });
+  await settingsDialog.getByRole("button", { name: "确定", exact: true }).click();
+
+  // Verify checkbox appears to the left of 启用 2-Pass Mode.
+  const vsBox = await page.getByLabel("启用 VapourSynth", { exact: true }).boundingBox();
+  const passBox = await page.getByLabel("启用 2-Pass Mode", { exact: true }).boundingBox();
+  expect(vsBox!.x).toBeLessThan(passBox!.x);
+
+  // Enable VS in "无字幕" mode only; "有字幕" stays disabled and separate presets stay independent.
+  await page.getByRole("radio", { name: "无字幕", exact: true }).click();
+  await page.getByLabel("启用 VapourSynth", { exact: true }).check();
+  await page.getByLabel("VPY 脚本", { exact: true }).fill("E:\\anime\\ichijyoma_light.vpy");
+  await page.getByRole("combobox", { name: "VapourSynth FFmpeg", exact: true }).click();
+  await page.getByRole("option", { name: /自定义 x265/ }).click();
+  await page.getByLabel("CRF / 单次参数", { exact: true }).fill("-c:v libx265 -crf 18.0");
+  await page.screenshot({ path: info.outputPath("encode-vs-light.png"), animations: "disabled" });
+
+  // Open VS settings dialog, check preview, switch to inline script and save.
+  await page.getByRole("button", { name: "参数设置", exact: true }).click();
+  const vsDialog = page.getByRole("dialog", { name: "VapourSynth 参数设置" });
+  await expect(vsDialog.getByLabel("命令预览")).toContainText("D:/vapoursynth_portable_26H1p/VSPipe.exe");
+  await expect(vsDialog.getByLabel("命令预览")).toContainText("D:/ffmpeg/ffmpeg.exe");
+  await vsDialog.getByRole("radio", { name: "内联脚本", exact: true }).click();
+  await vsDialog.getByLabel("脚本内容", { exact: true }).fill("import vapoursynth as vs\ncore = vs.core\n");
+  await expect(vsDialog.getByLabel("命令预览")).toContainText("<临时.vpy>");
+  await page.screenshot({ path: info.outputPath("vs-dialog-light.png"), animations: "disabled" });
+  await vsDialog.getByRole("button", { name: "确定", exact: true }).click();
+  await expect(page.getByText("内联脚本（2 行）")).toBeVisible();
+
+  // Check queue tag includes [VS].
+  await page.getByRole("button", { name: "添加任务", exact: true }).click();
+  await expect(page.locator(".queue-item").last()).toContainText("[VS]");
+
+  // New preset starts with VS disabled; "有字幕" stays disabled.
+  await page.getByRole("button", { name: "新建参数配置", exact: true }).click();
+  await page.keyboard.press("Enter");
+  await expect(page.getByLabel("启用 VapourSynth", { exact: true })).not.toBeChecked();
+  await page.getByRole("radio", { name: "有字幕", exact: true }).click();
+  await expect(page.getByLabel("启用 VapourSynth", { exact: true })).not.toBeChecked();
+
+  // Switch back and reload to confirm persistence.
+  await page.getByRole("radio", { name: "无字幕", exact: true }).click();
+  await page.getByRole("radio", { name: "配置1", exact: true }).click();
+  await page.reload();
+  await expect(page.getByLabel("启用 VapourSynth", { exact: true })).toBeChecked();
+  await expect(page.getByText("内联脚本（2 行）")).toBeVisible();
+
+  // Remove the selected FFmpeg entry in settings and verify warning indicator.
+  await page.getByRole("button", { name: "全局设置" }).click();
+  const sDialog = page.getByRole("dialog", { name: "全局设置" });
+  await sDialog.getByRole("button", { name: "删除 FFmpeg 路径 1" }).click();
+  await sDialog.getByRole("button", { name: "确定", exact: true }).click();
+  await expect(page.getByRole("combobox", { name: "VapourSynth FFmpeg", exact: true })).toContainText("已移除的 FFmpeg");
 });
 
 test("profile dialog supports outside close, validation, enter and context actions", async ({ page }) => {
@@ -596,7 +755,7 @@ test("settings keep their height and dialogs animate with compact parameter fiel
   await expect(dialog).toHaveCSS("animation-name", "enter");
   await expect(page.getByText("深色模式", { exact: true })).toHaveCount(0);
   const height = await dialog.evaluate(node => node.clientHeight);
-  await page.getByRole("button", { name: "CPU 默认参数" }).click();
+  await page.getByRole("button", { name: "默认参数", exact: true }).click();
   await dialog.getByLabel("启用 2-Pass Mode", { exact: true }).check();
   expect(await dialog.evaluate(node => node.clientHeight)).toBe(height);
   await page.screenshot({ path: info.outputPath("settings-fixed-height.png"), animations: "disabled" });
