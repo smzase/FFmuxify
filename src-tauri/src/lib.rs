@@ -2,20 +2,34 @@
 mod fonts;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::{fs, io::{BufRead, BufReader}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, Mutex}, thread, time::Instant};
+use std::{fs, io::{BufRead, BufReader}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, thread, time::Instant};
 use tauri::{menu::MenuBuilder, tray::{TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState}, AppHandle, Emitter, Manager, Theme, WindowEvent};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use tauri_plugin_dialog::DialogExt;
 
 struct TaskRunner {
-    process: Mutex<Option<Child>>,
+    pids: Mutex<Vec<u32>>,
     running: AtomicBool,
     stop_requested: AtomicBool,
 }
 impl TaskRunner {
     const fn new() -> Self {
-        Self { process: Mutex::new(None), running: AtomicBool::new(false), stop_requested: AtomicBool::new(false) }
+        Self { pids: Mutex::new(Vec::new()), running: AtomicBool::new(false), stop_requested: AtomicBool::new(false) }
+    }
+}
+struct CommandStep {
+    producer: Option<String>,
+    command: String,
+    display: String,
+}
+impl CommandStep {
+    fn single(command: String) -> Self {
+        Self { producer: None, display: command.clone(), command }
+    }
+    fn piped(producer: String, command: String) -> Self {
+        let display = format!("{producer} | {command}");
+        Self { producer: Some(producer), command, display }
     }
 }
 static ENCODE_RUNNER: TaskRunner = TaskRunner::new();
@@ -30,7 +44,7 @@ struct StartupWindow {
 const LEGACY_HARDWARE: [&str; 4] = ["CPU", "QSV", "NVENC", "VCN"];
 const LEGACY_CODECS: [&str; 4] = ["X264", "X265", "X266", "AV1"];
 const DEFAULT_VSPIPE_ARGS: &str = r#"-c y4m -a "src=<src>""#;
-const DEFAULT_VS_FFMPEG_INPUT_ARGS: &str = r#"-f yuv4mpegpipe -i - -i "<src>" -map 0:v:0 -map 1:a:0 -map_chapters 1"#;
+const DEFAULT_VS_FFMPEG_INPUT_ARGS: &str = r#"-f yuv4mpegpipe -i - -i "<src>" -map 0:v:0 -map 1:a:0? -map_chapters 1"#;
 const LEGACY_PROFILE_KEYS: [&str; 13] = [
     "param_matrix_with_sub", "param_matrix_no_sub", "param_matrix",
     "selected_hw_with_sub", "selected_hw_no_sub", "selected_hw",
@@ -553,7 +567,7 @@ fn resolve_vs_ffmpeg(profile: &Value) -> Result<String, String> {
     require_tool(trimmed, &display)?;
     Ok(quote(trimmed))
 }
-fn encode_commands(task: &Value) -> Result<(Vec<String>, String, String, Vec<String>), String> {
+fn encode_commands(task: &Value) -> Result<(Vec<CommandStep>, String, String, Vec<String>), String> {
     let profile = task.get("profile").ok_or("missing profile")?; let ep = task.get("ep").and_then(Value::as_str).unwrap_or("01"); let kind = task.get("type").and_then(Value::as_str).unwrap_or("NO_SUB"); let suffix = task.get("suffix").and_then(Value::as_str).unwrap_or("").to_string(); let task_id = task.get("id").and_then(Value::as_str).unwrap_or("task");
     let (src_dir, out_dir, src_t, out_t, sub) = match kind { "NO_SUB" => (s(profile,"source_dir_no_sub"),s(profile,"output_dir_no_sub"),s(profile,"source_no_sub"),s(profile,"out_no_sub"),None), "SC" => (s(profile,"source_dir_with_sub"),s(profile,"output_dir_with_sub"),s(profile,"source_temp"),s(profile,"out_sc"),Some((s(profile,"sub_dir"),s(profile,"sub_sc")))), _ => (s(profile,"source_dir_with_sub"),s(profile,"output_dir_with_sub"),s(profile,"source_temp"),s(profile,"out_tc"),Some((s(profile,"sub_dir"),s(profile,"sub_tc")))) };
     let src = resolve_file(&src_dir, &src_t, ep).ok_or_else(|| format!("❌ 文件缺失: {}", replace_ep(&src_t,ep)))?; let sub_file = sub.as_ref().and_then(|(dir,t)| resolve_file(dir,t,ep)); if kind != "NO_SUB" && sub_file.is_none() { return Err(format!("❌ 字幕文件缺失: {}", replace_ep(&sub.as_ref().unwrap().1,ep))); }
@@ -601,14 +615,14 @@ fn encode_commands(task: &Value) -> Result<(Vec<String>, String, String, Vec<Str
         if two {
             let a = pass_params(&p1, 1, &passlog);
             let b2 = pass_params(&p2, 2, &passlog);
-            commands.push(format!("{vspipe_part} | {ff_prefix}{filter} {a}"));
-            commands.push(format!("{vspipe_part} | {ff_prefix}{filter} {b2} \"{output}\""));
+            commands.push(CommandStep::piped(vspipe_part.clone(), format!("{ff_prefix}{filter} {a}")));
+            commands.push(CommandStep::piped(vspipe_part, format!("{ff_prefix}{filter} {b2} \"{output}\"")));
         } else {
-            commands.push(format!("{vspipe_part} | {ff_prefix}{filter} {crf} \"{output}\""));
+            commands.push(CommandStep::piped(vspipe_part, format!("{ff_prefix}{filter} {crf} \"{output}\"")));
         }
     } else {
         let filter = build_encode_filter(&param_text(&params, "filter"), ep, sub_name.as_deref())?;
-        if two { let a = pass_params(&p1, 1, &passlog); let b2 = pass_params(&p2, 2, &passlog); commands.push(format!("ffmpeg -y -i \"{src}\"{filter} {a}")); commands.push(format!("ffmpeg -y -i \"{src}\"{filter} {b2} \"{output}\"")); } else { commands.push(format!("ffmpeg -y -i \"{src}\"{filter} {crf} \"{output}\"")); }
+        if two { let a = pass_params(&p1, 1, &passlog); let b2 = pass_params(&p2, 2, &passlog); commands.push(CommandStep::single(format!("ffmpeg -y -i \"{src}\"{filter} {a}"))); commands.push(CommandStep::single(format!("ffmpeg -y -i \"{src}\"{filter} {b2} \"{output}\""))); } else { commands.push(CommandStep::single(format!("ffmpeg -y -i \"{src}\"{filter} {crf} \"{output}\""))); }
     }
     Ok((commands,work,output,temps))
 }
@@ -717,57 +731,145 @@ fn read_output(mut reader: impl BufRead, mut on_line: impl FnMut(String)) -> std
     if !pending.is_empty() { on_line(String::from_utf8_lossy(&pending).into_owned()); }
     Ok(())
 }
-fn shell_command(command: &str) -> Command {
+fn shell_command(command: &str, redirect_stderr: bool) -> Command {
     let mut builder = Command::new("cmd");
     builder.args(["/D", "/S", "/C"]);
-    let redirected = format!("\"{command} 2>&1\"");
+    let arg = if redirect_stderr { format!("\"{command} 2>&1\"") } else { format!("\"{command}\"") };
     // cmd.exe has different escaping rules from the C runtime used by Command::arg.
     #[cfg(windows)]
-    { builder.raw_arg(&redirected).creation_flags(0x08000000); }
+    { builder.raw_arg(&arg).creation_flags(0x08000000); }
     #[cfg(not(windows))]
-    builder.arg(&redirected);
+    builder.arg(&arg);
+    // Keep embedded Python (e.g. VapourSynth VSPipe) stderr in UTF-8 instead of the system code page.
+    builder.env("PYTHONIOENCODING", "utf-8");
     builder
 }
-fn execute(app: &AppHandle, runner: &'static TaskRunner, id: &str, command: &str, work_dir: &str, pass: usize, steps: usize) -> bool {
+fn kill_pid(pid: u32) {
+    let mut command = Command::new("taskkill");
+    command.args(["/F", "/T", "/PID", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    let _ = command.status();
+}
+fn execute_step(runner: &TaskRunner, step: &CommandStep, work_dir: &str, on_log: Arc<dyn Fn(String) + Send + Sync>, mut on_primary: impl FnMut(String)) -> bool {
+    if runner.stop_requested.load(Ordering::SeqCst) { return false; }
+    let mut producer_child = None;
+    let mut producer_err_reader = None;
+    let consumer_stdin = if let Some(producer_cmd) = &step.producer {
+        let mut p_builder = shell_command(producer_cmd, false);
+        p_builder.current_dir(work_dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut producer = match p_builder.spawn() {
+            Ok(child) => child,
+            Err(e) => { on_log(format!("🔴 [系统异常] 无法启动 VapourSynth 进程: {e}")); return false; }
+        };
+        if let Ok(mut lock) = runner.pids.lock() { lock.push(producer.id()); }
+        if runner.stop_requested.load(Ordering::SeqCst) {
+            kill_pid(producer.id());
+            let _ = producer.wait();
+            if let Ok(mut lock) = runner.pids.lock() { lock.clear(); }
+            return false;
+        }
+        let Some(producer_stdout) = producer.stdout.take() else {
+            kill_pid(producer.id());
+            let _ = producer.wait();
+            if let Ok(mut lock) = runner.pids.lock() { lock.clear(); }
+            on_log("🔴 [系统异常] 无法建立 VapourSynth 输出管道".into());
+            return false;
+        };
+        let producer_stderr = producer.stderr.take();
+        let err_cb = Arc::clone(&on_log);
+        producer_err_reader = Some(thread::spawn(move || {
+            if let Some(stderr) = producer_stderr {
+                let _ = read_output(BufReader::new(stderr), |line| err_cb(line));
+            }
+        }));
+        producer_child = Some(producer);
+        Stdio::from(producer_stdout)
+    } else {
+        Stdio::null()
+    };
+
+    let spawned = {
+        let mut builder = shell_command(&step.command, true);
+        builder.current_dir(work_dir).stdin(consumer_stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
+        builder.spawn()
+    };
+    let mut consumer = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(mut producer) = producer_child {
+                kill_pid(producer.id());
+                let _ = producer.wait();
+            }
+            if let Some(reader) = producer_err_reader { let _ = reader.join(); }
+            if let Ok(mut lock) = runner.pids.lock() { lock.clear(); }
+            on_log(format!("🔴 [系统异常] 无法启动进程: {e}"));
+            return false;
+        }
+    };
+    if let Ok(mut lock) = runner.pids.lock() { lock.push(consumer.id()); }
+    if runner.stop_requested.load(Ordering::SeqCst) { stop_runner(runner); }
+
+    let stdout = consumer.stdout.take();
+    let stderr = consumer.stderr.take();
+    let err_cb = Arc::clone(&on_log);
+    let error_reader = thread::spawn(move || {
+        if let Some(stderr) = stderr {
+            let _ = read_output(BufReader::new(stderr), |line| err_cb(line));
+        }
+    });
+    if let Some(out) = stdout {
+        let _ = read_output(BufReader::new(out), |line| on_primary(line));
+    }
+    let consumer_status = consumer.wait().ok();
+    let consumer_ok = consumer_status.map(|status| status.success()).unwrap_or(false);
+    let (producer_status, producer_ok) = if let Some(mut producer) = producer_child {
+        if (!consumer_ok || runner.stop_requested.load(Ordering::SeqCst)) && producer.try_wait().ok().flatten().is_none() {
+            kill_pid(producer.id());
+        }
+        let status = producer.wait().ok();
+        let ok = status.map(|s| s.success()).unwrap_or(false);
+        (Some(status), ok)
+    } else {
+        (None, true)
+    };
+    if let Ok(mut lock) = runner.pids.lock() { lock.clear(); }
+    let _ = error_reader.join();
+    if let Some(reader) = producer_err_reader { let _ = reader.join(); }
+
+    let stopped = runner.stop_requested.load(Ordering::SeqCst);
+    if !stopped {
+        if !producer_ok {
+            if let Some(status) = producer_status {
+                if consumer_ok {
+                    on_log(format!("⚠️ VapourSynth (VSPipe) 进程异常退出: {status:?}（FFmpeg 已提前结束，输出文件可能不完整，请勿直接使用）"));
+                } else {
+                    on_log(format!("VapourSynth (VSPipe) 进程异常退出: {status:?}"));
+                }
+            }
+        }
+        if !consumer_ok {
+            on_log(format!("进程异常退出: {consumer_status:?}"));
+        }
+    }
+    producer_ok && consumer_ok && !stopped
+}
+fn execute(app: &AppHandle, runner: &'static TaskRunner, id: &str, step: &CommandStep, work_dir: &str, pass: usize, steps: usize) -> bool {
     if runner.stop_requested.load(Ordering::SeqCst) { return false; }
     emit(app, "task-output", json!({"id":id,"line": format!("Working Directory: {work_dir}")}));
     if steps > 1 { emit(app, "task-output", json!({"id":id,"line": format!("正在执行 Step {pass}/{steps}: Pass {pass}")})); }
-    emit(app, "task-output", json!({"id":id,"line": format!("Executing: {command}")}));
-    let mut builder = shell_command(command);
-    builder.current_dir(work_dir).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match builder.spawn() {
-        Ok(c) => c,
-        Err(e) => { emit(app, "task-output", json!({"id":id,"line": format!("🔴 [系统异常] 无法启动进程: {e}")})); return false; }
-    };
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let error_app = app.clone();
-    let error_id = id.to_string();
-    let error_reader = thread::spawn(move || {
-        if let Some(stderr) = stderr {
-            let _ = read_output(BufReader::new(stderr), |line| emit(&error_app, "task-output", json!({"id":error_id,"line":line})));
-        }
-    });
-    if let Ok(mut lock) = runner.process.lock() { *lock = Some(child); }
-    if runner.stop_requested.load(Ordering::SeqCst) { stop_runner(runner); }
+    emit(app, "task-output", json!({"id":id,"line": format!("Executing: {}", step.display)}));
+    let log_app = app.clone();
+    let log_id = id.to_string();
+    let on_log: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |line| emit(&log_app, "task-output", json!({"id":log_id,"line":line})));
     let duration_re = Regex::new(r"Duration: (\d+:\d+:\d+\.\d+)").expect("duration regex");
     let time_re = Regex::new(r"time=\s*(\d+:\d+:\d+\.\d+)").expect("progress regex");
     let mut duration = None;
-    if let Some(out) = stdout {
-        let _ = read_output(BufReader::new(out), |line| {
-            if duration.is_none() { duration = duration_re.captures(&line).and_then(|c| timestamp_seconds(&c[1])); }
-            let progress = time_re.captures(&line).and_then(|c| timestamp_seconds(&c[1])).zip(duration).map(|(current, total)| (current / total).clamp(0.0, 1.0));
-            emit(app, "task-output", json!({"id":id,"line": line, "progress": progress, "pass": if steps > 1 { pass } else { 2 }}));
-        });
-    }
-    let child = runner.process.lock().ok().and_then(|mut lock| lock.take());
-    let status = child.and_then(|mut child| child.wait().ok());
-    let _ = error_reader.join();
-    let success = status.map(|status| status.success()).unwrap_or(false);
-    if !success && !runner.stop_requested.load(Ordering::SeqCst) {
-        emit(app, "task-output", json!({"id":id,"line":format!("进程异常退出: {status:?}")}));
-    }
-    success && !runner.stop_requested.load(Ordering::SeqCst)
+    execute_step(runner, step, work_dir, on_log, |line| {
+        if duration.is_none() { duration = duration_re.captures(&line).and_then(|c| timestamp_seconds(&c[1])); }
+        let progress = time_re.captures(&line).and_then(|c| timestamp_seconds(&c[1])).zip(duration).map(|(current, total)| (current / total).clamp(0.0, 1.0));
+        emit(app, "task-output", json!({"id":id,"line": line, "progress": progress, "pass": if steps > 1 { pass } else { 2 }}));
+    })
 }
 #[tauri::command]
 fn run_task(app: AppHandle, task: Value) -> Result<String, String> {
@@ -777,7 +879,7 @@ fn run_task(app: AppHandle, task: Value) -> Result<String, String> {
     let (commands, work, output, temps) = if ["NO_SUB", "SC", "TC"].contains(&kind) {
         let x = encode_commands(&task)?; (x.0, x.1, Some(x.2), x.3)
     } else {
-        let x = mux_commands(&task)?; (vec![x.0], x.1, None, vec![])
+        let x = mux_commands(&task)?; (vec![CommandStep::single(x.0)], x.1, None, vec![])
     };
     let id = task.get("id").and_then(Value::as_str).unwrap_or("task").to_string();
     let event_id = id.clone();
@@ -807,20 +909,12 @@ fn run_task(app: AppHandle, task: Value) -> Result<String, String> {
     Ok(id)
 }
 
-fn stop_runner(runner: &'static TaskRunner) -> bool {
+fn stop_runner(runner: &TaskRunner) -> bool {
     if !runner.running.load(Ordering::SeqCst) { return false; }
     runner.stop_requested.store(true, Ordering::SeqCst);
-    if let Ok(lock) = runner.process.lock() {
-        if let Some(child) = lock.as_ref() {
-            let mut command = Command::new("taskkill");
-            command.args(["/F", "/T", "/PID", &child.id().to_string()]).stdout(Stdio::null()).stderr(Stdio::null());
-            #[cfg(windows)]
-            command.creation_flags(0x08000000);
-            let _ = command.status();
-            return true;
-        }
-    }
-    runner.running.load(Ordering::SeqCst)
+    let pids = runner.pids.lock().map(|lock| lock.clone()).unwrap_or_default();
+    for pid in &pids { kill_pid(*pid); }
+    !pids.is_empty() || runner.running.load(Ordering::SeqCst)
 }
 
 #[tauri::command]
@@ -1006,8 +1100,9 @@ mod tests {
         let task = json!({"type":"NO_SUB","ep":"01","profile":profile,"suffix":""});
         let (commands, _, output, _) = encode_commands(&task).unwrap();
         assert_eq!(commands.len(), 2);
-        assert!(commands[0].contains("-pass 1"));
-        assert!(commands[1].contains("-pass 2"));
+        assert!(commands[0].display.contains("-pass 1"));
+        assert!(commands[1].display.contains("-pass 2"));
+        assert!(commands[0].producer.is_none());
         assert!(output.ends_with("result-01.mp4"));
 
         // Direct legacy snapshot without encode_presets_* still works.
@@ -1022,7 +1117,7 @@ mod tests {
         });
         let (legacy_cmds, _, _, _) = encode_commands(&json!({"type":"NO_SUB","ep":"01","profile":legacy,"suffix":""})).unwrap();
         assert_eq!(legacy_cmds.len(), 1);
-        assert!(legacy_cmds[0].contains("-c:v hevc_nvenc -cq 20"));
+        assert!(legacy_cmds[0].display.contains("-c:v hevc_nvenc -cq 20"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1038,14 +1133,70 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_shell_preserves_quoted_arguments_and_pipes() {
-        let output = shell_command(r#"echo "folder with spaces\source.mkv""#).output().unwrap();
+    fn windows_shell_preserves_quoted_arguments_and_sets_utf8_python_env() {
+        let output = shell_command(r#"echo "folder with spaces\source.mkv""#, true).output().unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), r#""folder with spaces\source.mkv""#);
 
-        let piped = shell_command(r#"cmd /C "echo hello-pipe" | findstr /C:"hello-pipe""#).output().unwrap();
-        assert!(piped.status.success());
-        assert_eq!(String::from_utf8_lossy(&piped.stdout).trim(), "hello-pipe");
+        let env_out = shell_command("echo %PYTHONIOENCODING%", true).output().unwrap();
+        assert!(env_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&env_out.stdout).trim(), "utf-8");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn execute_step_tracks_both_pipeline_exit_codes_and_stops_stalled_producer() {
+        let dir = temp_dir("pipe-exec");
+        let work = dir.to_str().unwrap();
+
+        // 1. Both succeed, stdin pipe transfers producer stdout to consumer.
+        let runner = TaskRunner::new();
+        runner.running.store(true, Ordering::SeqCst);
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut primary = Vec::new();
+        let cb_logs = Arc::clone(&logs);
+        let ok = execute_step(
+            &runner,
+            &CommandStep::piped("echo hello-pipe".into(), "findstr /C:\"hello-pipe\"".into()),
+            work,
+            Arc::new(move |line| cb_logs.lock().unwrap().push(line)),
+            |line| primary.push(line),
+        );
+        assert!(ok);
+        assert_eq!(primary, ["hello-pipe"]);
+
+        // 2. Producer fails mid-stream (exit 1) while consumer reads piped output and exits 0 -> overall failure.
+        let runner = TaskRunner::new();
+        runner.running.store(true, Ordering::SeqCst);
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cb_logs = Arc::clone(&logs);
+        let ok = execute_step(
+            &runner,
+            &CommandStep::piped("(echo partial-frame & echo boom 1>&2 & exit /b 3)".into(), "findstr /C:\"partial-frame\"".into()),
+            work,
+            Arc::new(move |line| cb_logs.lock().unwrap().push(line)),
+            |_| {},
+        );
+        assert!(!ok, "producer failure must fail step even when consumer exits 0");
+        let collected = logs.lock().unwrap().join("\n");
+        assert!(collected.contains("boom"), "expected producer stderr in logs, got: {collected}");
+        assert!(collected.contains("VSPipe"), "expected VSPipe warning in logs, got: {collected}");
+
+        // 3. Consumer exits non-zero immediately while producer would otherwise wait 10s -> producer is terminated promptly.
+        let runner = TaskRunner::new();
+        runner.running.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        let ok = execute_step(
+            &runner,
+            &CommandStep::piped("ping -n 11 127.0.0.1 >nul".into(), "exit /b 1".into()),
+            work,
+            Arc::new(|_| {}),
+            |_| {},
+        );
+        assert!(!ok);
+        assert!(started.elapsed().as_secs() < 5, "stalled producer should be killed promptly, took {:?}", started.elapsed());
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1197,11 +1348,11 @@ mod tests {
         let (sc_cmds, _, _, _) = encode_commands(&json!({"type":"SC","ep":"02","profile":profile,"suffix":""})).unwrap();
         assert_eq!(sc_cmds.len(), 2);
         for cmd in &sc_cmds {
-            assert!(cmd.contains("-vf \"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,ass='02.zh-hans.ass'\""));
+            assert!(cmd.display.contains("-vf \"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,ass='02.zh-hans.ass'\""));
         }
         let (tc_cmds, _, _, _) = encode_commands(&json!({"type":"TC","ep":"02","profile":profile,"suffix":""})).unwrap();
-        assert!(tc_cmds[0].contains("ass='02.zh-hant.ass'"));
-        assert!(tc_cmds[1].contains("ass='02.zh-hant.ass'"));
+        assert!(tc_cmds[0].display.contains("ass='02.zh-hant.ass'"));
+        assert!(tc_cmds[1].display.contains("ass='02.zh-hant.ass'"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1245,9 +1396,9 @@ mod tests {
         assert_eq!(cmds.len(), 1);
         assert!(temps.is_empty());
         assert_eq!(
-            cmds[0],
+            cmds[0].display,
             format!(
-                "\"{}\" -c y4m -a \"src={}\" \"{}\" - | \"{}\" -y -f yuv4mpegpipe -i - -i \"{}\" -map 0:v:0 -map 1:a:0 -map_chapters 1 -c:v libx265 -crf 18 \"{}\"",
+                "\"{}\" -c y4m -a \"src={}\" \"{}\" - | \"{}\" -y -f yuv4mpegpipe -i - -i \"{}\" -map 0:v:0 -map 1:a:0? -map_chapters 1 -c:v libx265 -crf 18 \"{}\"",
                 vspipe.to_string_lossy(),
                 source.to_string_lossy(),
                 vpy.to_string_lossy(),
@@ -1256,6 +1407,8 @@ mod tests {
                 output
             )
         );
+        assert!(cmds[0].producer.as_deref().unwrap().contains("VSPipe.exe"));
+        assert!(cmds[0].command.contains("ffmpeg-custom.exe"));
 
         // Missing selected ffmpeg entry is rejected cleanly.
         let mut bad_ff = profile.clone();
@@ -1278,9 +1431,9 @@ mod tests {
         let temp_vpy = inline_temps.iter().find(|p| p.ends_with(".vpy")).expect("temp vpy tracked");
         assert!(Path::new(temp_vpy).is_file());
         assert_eq!(fs::read_to_string(temp_vpy).unwrap(), "import vapoursynth as vs\ncore = vs.core\n");
-        assert!(inline_cmds[0].contains("| ffmpeg -y "));
-        assert!(inline_cmds[0].contains(temp_vpy));
-        assert!(inline_cmds[1].contains(temp_vpy));
+        assert!(inline_cmds[0].display.contains("| ffmpeg -y "));
+        assert!(inline_cmds[0].display.contains(temp_vpy));
+        assert!(inline_cmds[1].display.contains(temp_vpy));
 
         // <sub> in NO_SUB vspipe_args is rejected.
         let mut bad_sub = profile.clone();
@@ -1313,18 +1466,18 @@ mod tests {
             }
         });
         let (sc_auto, _, _, _) = encode_commands(&json!({"id":"t6","type":"SC","ep":"01","profile":profile,"suffix":""})).unwrap();
-        assert!(sc_auto[0].contains("-vf \"setparams=color_primaries=bt709,subtitles='01.zh-hans.ass'\""));
+        assert!(sc_auto[0].display.contains("-vf \"setparams=color_primaries=bt709,subtitles='01.zh-hans.ass'\""));
 
         // Subtitle mode: skips auto-appending subtitles when vspipe_args passes <sub_path>.
         profile["encode_presets_with_sub"][0]["vapoursynth"]["vspipe_args"] = json!("-c y4m -a \"src=<src>\" -a \"sub=<sub_path>\"");
         let (sc_vs_sub, _, _, _) = encode_commands(&json!({"id":"t7","type":"SC","ep":"01","profile":profile,"suffix":""})).unwrap();
-        assert!(sc_vs_sub[0].contains(&format!("-a \"sub={}\"", sub.to_string_lossy())));
-        assert!(sc_vs_sub[0].contains("-vf \"setparams=color_primaries=bt709\""));
-        assert!(!sc_vs_sub[0].contains("subtitles="));
+        assert!(sc_vs_sub[0].display.contains(&format!("-a \"sub={}\"", sub.to_string_lossy())));
+        assert!(sc_vs_sub[0].display.contains("-vf \"setparams=color_primaries=bt709\""));
+        assert!(!sc_vs_sub[0].display.contains("subtitles="));
 
         profile["encode_presets_with_sub"][0]["filter"] = json!("");
         let (sc_vs_sub_empty, _, _, _) = encode_commands(&json!({"id":"t8","type":"SC","ep":"01","profile":profile,"suffix":""})).unwrap();
-        assert!(!sc_vs_sub_empty[0].contains("-vf"));
+        assert!(!sc_vs_sub_empty[0].display.contains("-vf"));
 
         fs::remove_dir_all(dir).unwrap();
     }

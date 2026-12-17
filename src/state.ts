@@ -4,7 +4,7 @@ const LEGACY_HARDWARE = ["CPU", "QSV", "NVENC", "VCN"] as const;
 const LEGACY_CODECS = ["X264", "X265", "X266", "AV1"] as const;
 
 export const DEFAULT_VSPIPE_ARGS = '-c y4m -a "src=<src>"';
-export const DEFAULT_VS_FFMPEG_INPUT_ARGS = '-f yuv4mpegpipe -i - -i "<src>" -map 0:v:0 -map 1:a:0 -map_chapters 1';
+export const DEFAULT_VS_FFMPEG_INPUT_ARGS = '-f yuv4mpegpipe -i - -i "<src>" -map 0:v:0 -map 1:a:0? -map_chapters 1';
 
 export const defaultVapourSynth = (): VapourSynthConfig => ({
   enabled: false,
