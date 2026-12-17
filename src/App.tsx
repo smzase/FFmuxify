@@ -354,9 +354,14 @@ export default function App() {
     catch (error) { setNotice("关闭前保存失败：" + String(error)); }
   };
   closeHandler.current = quit => {
-    const exit = quit || stateRef.current?.settings.close_behavior === "exit";
-    if (exit && Object.values(activeRef.current).some(Boolean)) setConfirmation({ title: "退出程序", description: "任务仍在运行，退出会停止任务并清理未完成的压制文件。", action: "停止并退出", confirm: () => { setConfirmation(null); void closeWindow(true); } });
-    else void closeWindow(exit);
+    const busy = Object.values(activeRef.current).some(Boolean);
+    if (quit) {
+      if (busy) setConfirmation({ title: "退出程序", description: "任务仍在运行，退出会停止任务并清理未完成的压制文件。", action: "停止并退出", confirm: () => { setConfirmation(null); void closeWindow(true); } });
+      else void closeWindow(true);
+      return;
+    }
+    const exit = stateRef.current?.settings.close_behavior === "exit" && !busy;
+    void closeWindow(exit);
   };
   const browse = async (key: keyof Profile, file = false) => {
     try {

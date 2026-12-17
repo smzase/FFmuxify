@@ -353,6 +353,7 @@ export function SettingsDialog({ settings, close, save }: { settings: Settings; 
           <Check label="封装完成后集数自动 +1" checked={draft.auto_ep_mux} onChange={value => update({ auto_ep_mux: value })} />
           <Check label="有字幕和无字幕集数独立计数" checked={draft.ep_not_shared} onChange={value => update({ ep_not_shared: value })} />
           <h3>关闭行为</h3><Segmented label="关闭行为" items={["tray", "exit"]} value={draft.close_behavior} onChange={value => update({ close_behavior: value as Settings["close_behavior"] })} />
+          {draft.close_behavior === "exit" && <span className="vs-hint">有任务进行中时，关闭窗口将自动最小化到托盘。</span>}
         </div> : <div className="setting-stack">
           <h3>新配置默认参数</h3>
           <div className="params-head">

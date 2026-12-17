@@ -480,7 +480,11 @@ test("encode and mux controls run independently", async ({ page }) => {
           for (const id of listeners.get(event) ?? []) callbacks.get(id)?.({ payload });
         },
       },
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener: (event: string, eventId: number) => {
+          listeners.set(event, (listeners.get(event) ?? []).filter(id => id !== eventId));
+        },
+      },
       __TAURI_INTERNALS__: {
         transformCallback: (callback: (event: { payload: unknown }) => void) => {
           const id = ++callbackId;
@@ -535,6 +539,75 @@ test("encode and mux controls run independently", async ({ page }) => {
   await page.getByRole("radio", { name: "封装", exact: true }).click();
   await expect(page.locator(".queue-panel").getByRole("button", { name: "停止", exact: true })).toBeVisible();
   await expect.poll(async () => (await native()).stop).toEqual(["mux"]);
+});
+
+test("close_behavior exit minimizes to tray while tasks are running, and exits when idle", async ({ page }) => {
+  const settings = { ...defaultSettings(), close_behavior: "exit" as const };
+  await page.addInitScript(initial => {
+    const callbacks = new Map<number, (event: { payload: unknown }) => void>();
+    const listeners = new Map<string, number[]>();
+    const calls: { run: { id: string; type: string }[]; finishClose: boolean[] } = { run: [], finishClose: [] };
+    let callbackId = 0;
+    Object.assign(window, {
+      __mockClose: {
+        calls,
+        emit: (event: string, payload: unknown) => {
+          for (const id of listeners.get(event) ?? []) callbacks.get(id)?.({ payload });
+        },
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener: (event: string, eventId: number) => {
+          listeners.set(event, (listeners.get(event) ?? []).filter(id => id !== eventId));
+        },
+      },
+      __TAURI_INTERNALS__: {
+        transformCallback: (callback: (event: { payload: unknown }) => void) => {
+          const id = ++callbackId;
+          callbacks.set(id, callback);
+          return id;
+        },
+        invoke: async (command: string, args: { event?: string; handler?: number; task?: { id: string; type: string }; exit?: boolean } = {}) => {
+          if (command === "load_state") return initial;
+          if (command === "plugin:event|listen") {
+            listeners.set(args.event!, [...(listeners.get(args.event!) ?? []), args.handler!]);
+            return args.handler;
+          }
+          if (command === "run_task") {
+            calls.run.push({ id: args.task!.id, type: args.task!.type });
+            return args.task!.id;
+          }
+          if (command === "finish_close") { calls.finishClose.push(Boolean(args.exit)); }
+          return undefined;
+        },
+      },
+    });
+  }, { settings, profiles: { "示例配置": newProfile() }, config_dir: "Test" });
+
+  type MockClose = { calls: { run: { id: string; type: string }[]; finishClose: boolean[] }; emit: (event: string, payload: unknown) => void };
+  const closeMock = () => page.evaluate(() => (window as typeof window & { __mockClose: MockClose }).__mockClose.calls);
+
+  await loaded(page);
+  await page.getByRole("button", { name: "简体", exact: true }).click();
+  await page.getByRole("button", { name: "开始压制", exact: true }).click();
+  await expect.poll(async () => (await closeMock()).run.length).toBe(1);
+
+  // Window close while busy -> minimize to tray (exit: false) without confirm dialog.
+  await page.evaluate(() => (window as typeof window & { __mockClose: MockClose }).__mockClose.emit("close-requested", { quit: false }));
+  await expect.poll(async () => (await closeMock()).finishClose).toEqual([false]);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // Tray explicit quit while busy -> still asks for confirmation.
+  await page.evaluate(() => (window as typeof window & { __mockClose: MockClose }).__mockClose.emit("close-requested", { quit: true }));
+  await expect(page.getByRole("dialog", { name: "退出程序" })).toBeVisible();
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // After task finishes -> window close exits directly (exit: true).
+  const runningId = (await closeMock()).run[0].id;
+  await page.evaluate(id => (window as typeof window & { __mockClose: MockClose }).__mockClose.emit("task-finished", { id, success: true, stopped: false, duration: "1s" }), runningId);
+  await expect(page.getByRole("button", { name: "强制终止" })).toBeDisabled();
+  await page.evaluate(() => (window as typeof window & { __mockClose: MockClose }).__mockClose.emit("close-requested", { quit: false }));
+  await expect.poll(async () => (await closeMock()).finishClose).toEqual([false, true]);
 });
 
 test("only editable text and logs can be selected; default context menu is prevented", async ({ page }) => {
