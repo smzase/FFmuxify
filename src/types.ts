@@ -16,6 +16,7 @@ export interface ParamSet {
   crf: string;
   pass1: string;
   pass2: string;
+  enable_sub: boolean;
   enable_2pass: boolean;
   vapoursynth: VapourSynthConfig;
 }
@@ -36,8 +37,8 @@ export interface Profile {
   source_dir_with_sub: string; output_dir_with_sub: string; source_dir_no_sub: string; output_dir_no_sub: string;
   source_temp: string; sub_dir: string; sub_sc: string; sub_tc: string; out_sc: string; out_tc: string;
   source_no_sub: string; out_no_sub: string; last_ep: string; last_ep_no_sub: string;
-  selected_preset_with_sub: string; selected_preset_no_sub: string;
-  encode_presets_with_sub: EncodePreset[]; encode_presets_no_sub: EncodePreset[];
+  selected_preset: string;
+  encode_presets: EncodePreset[];
   extract_source_dir: string; extract_source_name: string; extract_output_dir: string; extract_output_name: string; extract_ep: string; extract_chapter_file: string;
   extract_no_subs: boolean; extract_no_fonts: boolean; extract_no_chapters: boolean; extract_keep_only_av: boolean; extract_remove_names: boolean;
   subset_sub_dir: string; subset_font_dir: string; subset_ep: string; subset_sub_sc: string; subset_sub_tc: string;
@@ -68,3 +69,13 @@ export interface AppState {
   config_dir: string;
 }
 export interface QueueTask { id: string; type: TaskType | "extract" | "subset" | "mux"; ep: string; profileName: string; profile: Profile; suffix?: string; description: string; status: "pending" | "running" | "done" | "error"; progress: number; pass: number; }
+export type LogBucket = "encode" | "mux" | "subset";
+export interface TaskLogEntry {
+  id: string;
+  bucket: LogBucket;
+  title: string;
+  status: "running" | "done" | "error" | "stopped";
+  duration?: string;
+  lines: string[];
+  expanded: boolean;
+}

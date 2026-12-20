@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import { Moon, Sun, Settings as SettingsIcon, Plus, Pencil, Trash2, GripVertical, FolderPlus, ChevronRight, Users } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { Moon, Sun, Settings as SettingsIcon, Plus, Pencil, Trash2, Copy, GripVertical, FolderPlus, ChevronRight, Users } from "lucide-react";
 import { DndContext, DragOverlay, MeasuringStrategy, PointerSensor, KeyboardSensor, closestCenter, pointerWithin, defaultDropAnimationSideEffects, useDroppable, useSensor, useSensors, type CollisionDetection, type DragEndEvent, type DragOverEvent, type DragStartEvent, type DropAnimation } from "@dnd-kit/core";
 import { SortableContext, useSortable, sortableKeyboardCoordinates, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -8,13 +8,13 @@ import { Segmented } from "./components/fields";
 import { toast } from "sonner";
 import { Toaster } from "./components/ui/sonner";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "./components/ui/context-menu";
-import { BatchDialog, ConfirmDialog, NameDialog, SettingsDialog, type BatchKind } from "./components/dialogs";
+import { BatchDialog, ConfirmDialog, NameDialog, SettingsDialog, type BatchKind, type BatchTarget } from "./components/dialogs";
 import { EncodeWorkspace, MuxWorkspace } from "./components/workspaces";
 import { EncodeLogPanel, MuxLogPanel, QueuePanel, emptyMetrics } from "./components/panels";
 import { api } from "./api";
 import { fontStack } from "./lib/fonts";
-import { activePresetOf, isEncode, newProfile } from "./state";
-import type { AppState, Profile, ProfileGroup, QueueTask, Settings } from "./types";
+import { activePresetOf, duplicateName, isEncode, newProfile } from "./state";
+import type { AppState, LogBucket, Profile, ProfileGroup, QueueTask, Settings, TaskLogEntry } from "./types";
 
 type Workflow = "encode" | "mux";
 type Output = { id: string; line: string; progress?: number | null; pass?: number };
@@ -116,7 +116,11 @@ const moveProfileInLayout = (
   return next;
 };
 
-function SortableProfile({ name, active, selected, grouped, dragKind, select, rename, remove }: { name: string; active: boolean; selected: boolean; grouped?: boolean; dragKind: ActiveSidebarDrag["kind"] | null; select: (event: ReactMouseEvent<HTMLButtonElement>) => void; rename: () => void; remove: () => void }) {
+const MAX_LINES_PER_TASK = 10000;
+const MAX_LOG_TASKS_PER_BUCKET = 200;
+const logBucketOf = (type: QueueTask["type"]): LogBucket => isEncode(type) ? "encode" : type === "subset" ? "subset" : "mux";
+
+function SortableProfile({ name, active, selected, grouped, dragKind, select, rename, duplicate, remove }: { name: string; active: boolean; selected: boolean; grouped?: boolean; dragKind: ActiveSidebarDrag["kind"] | null; select: (event: ReactMouseEvent<HTMLButtonElement>) => void; rename: () => void; duplicate: () => void; remove: () => void }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: name,
     disabled: dragKind === "group",
@@ -126,7 +130,7 @@ function SortableProfile({ name, active, selected, grouped, dragKind, select, re
     <button ref={setNodeRef} {...attributes} {...listeners} className={"profile " + (active ? "active " : "") + (selected ? "selected " : "") + (grouped ? "grouped " : "") + (isDragging ? "dragging" : "")} aria-pressed={active} aria-selected={selected} title={dragKind ? undefined : name} onClick={select} style={{ transform: isDragging ? undefined : CSS.Translate.toString(transform), transition }}>
       <GripVertical className="profile-grip" size={14} aria-hidden="true" /><span>{name}</span>
     </button>
-  </ContextMenuTrigger><ContextMenuContent><ContextMenuItem onSelect={rename}><Pencil size={14} />重命名</ContextMenuItem><ContextMenuItem className="danger" onSelect={remove}><Trash2 size={14} />删除配置</ContextMenuItem></ContextMenuContent></ContextMenu>;
+  </ContextMenuTrigger><ContextMenuContent><ContextMenuItem onSelect={rename}><Pencil size={14} />重命名</ContextMenuItem><ContextMenuItem onSelect={duplicate}><Copy size={14} />复制配置</ContextMenuItem><ContextMenuItem className="danger" onSelect={remove}><Trash2 size={14} />删除配置</ContextMenuItem></ContextMenuContent></ContextMenu>;
 }
 
 function UngroupedDropZone({ empty, draggingProfile, highlighted, children }: { empty: boolean; draggingProfile: boolean; highlighted: boolean; children: ReactNode }) {
@@ -181,10 +185,10 @@ export default function App() {
   const [tasks, setTasks] = useState<QueueTask[]>([]);
   const [queueMode, setQueueMode] = useState<Record<Workflow, boolean>>({ encode: false, mux: false });
   const [active, setActive] = useState<Record<Workflow, QueueTask | null>>({ encode: null, mux: null });
-  const [logs, setLogs] = useState({ encode: [] as string[], mux: [] as string[], subset: [] as string[] });
+  const [taskLogs, setTaskLogs] = useState<Record<LogBucket, TaskLogEntry[]>>({ encode: [], mux: [], subset: [] });
   const [metrics, setMetrics] = useState(emptyMetrics);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchTarget, setBatchTarget] = useState<BatchTarget | null>(null);
   const [nameDialog, setNameDialog] = useState<{ target: string | null; kind: "profile" | "group" } | null>(null);
   const [selectedProfiles, setSelectedProfiles] = useState<string[]>([]);
   const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null);
@@ -196,6 +200,8 @@ export default function App() {
   const stateRef = useRef(state);
   const dragPreviewRef = useRef<SidebarLayout | null>(null);
   const activeRef = useRef<Record<Workflow, QueueTask | null>>({ encode: null, mux: null });
+  const pendingLogsRef = useRef<Map<string, { bucket: LogBucket; title: string; lines: string[] }>>(new Map());
+  const flushLogsTimerRef = useRef<number | null>(null);
   const startedAt = useRef(0);
   const completed = useRef(new Set<string>());
   const closeHandler = useRef<(quit: boolean) => void>(() => {});
@@ -212,10 +218,126 @@ export default function App() {
   const profileSensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }), useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }));
   const running = !!active[workflow];
   const visibleTasks = tasks.filter(task => workflowOf(task) === workflow);
-  const appendLog = (task: QueueTask, line: string) => {
-    const key = isEncode(task.type) ? "encode" : task.type === "subset" ? "subset" : "mux";
-    setLogs(previous => ({ ...previous, [key]: [...previous[key].slice(-4999), line] }));
-  };
+
+  const flushPendingLogs = useCallback(() => {
+    if (flushLogsTimerRef.current !== null) {
+      window.clearTimeout(flushLogsTimerRef.current);
+      flushLogsTimerRef.current = null;
+    }
+    if (pendingLogsRef.current.size === 0) return;
+    const batch = Array.from(pendingLogsRef.current.entries());
+    pendingLogsRef.current.clear();
+    setTaskLogs(previous => {
+      const next = { ...previous };
+      const touched = new Set<LogBucket>();
+      for (const [id, item] of batch) {
+        if (item.lines.length === 0) continue;
+        if (!touched.has(item.bucket)) {
+          next[item.bucket] = [...next[item.bucket]];
+          touched.add(item.bucket);
+        }
+        const list = next[item.bucket];
+        const index = list.findIndex(entry => entry.id === id);
+        if (index >= 0) {
+          const existing = list[index];
+          const combined = existing.lines.length + item.lines.length > MAX_LINES_PER_TASK
+            ? [...existing.lines, ...item.lines].slice(-MAX_LINES_PER_TASK)
+            : [...existing.lines, ...item.lines];
+          list[index] = { ...existing, lines: combined };
+        } else {
+          list.push({
+            id,
+            bucket: item.bucket,
+            title: item.title,
+            status: "running",
+            lines: item.lines.slice(-MAX_LINES_PER_TASK),
+            expanded: true,
+          });
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const queueLogLine = useCallback((task: QueueTask, line: string) => {
+    const bucket = logBucketOf(task.type);
+    const existing = pendingLogsRef.current.get(task.id);
+    if (existing) existing.lines.push(line);
+    else pendingLogsRef.current.set(task.id, { bucket, title: task.description, lines: [line] });
+    if (flushLogsTimerRef.current === null) {
+      flushLogsTimerRef.current = window.setTimeout(flushPendingLogs, 32);
+    }
+  }, [flushPendingLogs]);
+
+  const startTaskLog = useCallback((task: QueueTask) => {
+    const bucket = logBucketOf(task.type);
+    pendingLogsRef.current.delete(task.id);
+    setTaskLogs(previous => {
+      const filtered = previous[bucket].filter(entry => entry.id !== task.id);
+      const nextList: TaskLogEntry[] = [
+        ...filtered.slice(-(MAX_LOG_TASKS_PER_BUCKET - 1)),
+        { id: task.id, bucket, title: task.description, status: "running", lines: [], expanded: true },
+      ];
+      return { ...previous, [bucket]: nextList };
+    });
+  }, []);
+
+  const finishTaskLog = useCallback((task: QueueTask, status: TaskLogEntry["status"], finalLine: string, duration?: string) => {
+    const bucket = logBucketOf(task.type);
+    const pending = pendingLogsRef.current.get(task.id);
+    pendingLogsRef.current.delete(task.id);
+    const extraLines = pending ? [...pending.lines, finalLine] : [finalLine];
+    setTaskLogs(previous => {
+      const list = [...previous[bucket]];
+      const index = list.findIndex(entry => entry.id === task.id);
+      if (index >= 0) {
+        const existing = list[index];
+        const combined = existing.lines.length + extraLines.length > MAX_LINES_PER_TASK
+          ? [...existing.lines, ...extraLines].slice(-MAX_LINES_PER_TASK)
+          : [...existing.lines, ...extraLines];
+        list[index] = { ...existing, status, duration, lines: combined, expanded: false };
+      } else {
+        list.push({
+          id: task.id,
+          bucket,
+          title: task.description,
+          status,
+          duration,
+          lines: extraLines.slice(-MAX_LINES_PER_TASK),
+          expanded: false,
+        });
+      }
+      return { ...previous, [bucket]: list };
+    });
+  }, []);
+
+  const toggleTaskLog = useCallback((bucket: LogBucket, id: string) => {
+    setTaskLogs(previous => ({
+      ...previous,
+      [bucket]: previous[bucket].map(entry => entry.id === id ? { ...entry, expanded: !entry.expanded } : entry),
+    }));
+  }, []);
+
+  const clearTaskLog = useCallback((bucket: LogBucket, id: string) => {
+    pendingLogsRef.current.delete(id);
+    setTaskLogs(previous => ({
+      ...previous,
+      [bucket]: previous[bucket].flatMap(entry => {
+        if (entry.id !== id) return [entry];
+        return entry.status === "running" ? [{ ...entry, lines: [] }] : [];
+      }),
+    }));
+  }, []);
+
+  const clearAllLogs = useCallback((bucket: LogBucket) => {
+    for (const [id, item] of pendingLogsRef.current.entries()) {
+      if (item.bucket === bucket) pendingLogsRef.current.delete(id);
+    }
+    setTaskLogs(previous => ({
+      ...previous,
+      [bucket]: previous[bucket].filter(entry => entry.status === "running").map(entry => ({ ...entry, lines: [] })),
+    }));
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -274,7 +396,7 @@ export default function App() {
         const task = Object.values(activeRef.current).find(item => item?.id === output.id);
         if (!task) return;
         // FFmpeg status still drives metrics/progress, but must not flood the log.
-        if (!isEncode(task.type) || !/^\s*(?:frame|size)=.*\btime=/.test(output.line)) appendLog(task, output.line);
+        if (!isEncode(task.type) || !/^\s*(?:frame|size)=.*\btime=/.test(output.line)) queueLogLine(task, output.line);
         if (isEncode(task.type)) {
           const time = output.line.match(/time=\s*(\d+:\d+:\d+\.\d+)/)?.[1];
           const speed = output.line.match(/speed=\s*([\d.]+x)/)?.[1];
@@ -288,7 +410,9 @@ export default function App() {
         const task = Object.values(activeRef.current).find(item => item?.id === result.id);
         if (!task) return;
         const mode = workflowOf(task);
-        appendLog(task, result.stopped ? "任务已停止" : (result.success ? "完成，用时 " : "失败，用时 ") + result.duration);
+        const logStatus = result.stopped ? "stopped" : result.success ? "done" : "error";
+        const finalLine = result.stopped ? "任务已停止" : (result.success ? "完成，用时 " : "失败，用时 ") + result.duration;
+        finishTaskLog(task, logStatus, finalLine, result.stopped ? undefined : result.duration);
         if (result.stopped) {
           setQueueMode(previous => ({ ...previous, [mode]: false }));
           setTasks(previous => isEncode(task.type) ? previous.filter(item => !isEncode(item.type)) : previous.map(item => item.id === task.id ? { ...item, status: "error" } : item));
@@ -317,8 +441,15 @@ export default function App() {
     ];
     const unlisteners: (() => void)[] = [];
     for (const subscription of subscriptions) void subscription.then(unlisten => disposed ? unlisten() : unlisteners.push(unlisten));
-    return () => { disposed = true; unlisteners.forEach(unlisten => unlisten()); };
-  }, []);
+    return () => {
+      disposed = true;
+      unlisteners.forEach(unlisten => unlisten());
+      if (flushLogsTimerRef.current !== null) {
+        window.clearTimeout(flushLogsTimerRef.current);
+        flushLogsTimerRef.current = null;
+      }
+    };
+  }, [queueLogLine, finishTaskLog]);
   useEffect(() => {
     if (!active.encode) return;
     const timer = window.setInterval(() => {
@@ -373,8 +504,7 @@ export default function App() {
     if (!profile || !state) return null;
     if (!ep.trim()) { setNotice("请输入集数"); return null; }
     const p = structuredClone(profile);
-    const mode = type === "NO_SUB" ? "no_sub" : "with_sub";
-    const params = activePresetOf(p, mode);
+    const params = activePresetOf(p);
     const labels = { extract: "提取", subset: "子集", mux: "混流", SC: "SC", TC: "TC", NO_SUB: "NO_SUB" };
     const tag = (isEncode(type) && params.vapoursynth?.enabled ? " [VS]" : "") + (isEncode(type) && params.enable_2pass ? " [2-Pass]" : "");
     if (!suffix) completed.current.delete(historyKey(profileName, ep.trim(), type));
@@ -388,7 +518,7 @@ export default function App() {
     const mode = workflowOf(task);
     if (activeRef.current[mode]) return;
     const settings = stateRef.current?.settings;
-    const encodePreset = isEncode(task.type) ? activePresetOf(task.profile, task.type === "NO_SUB" ? "no_sub" : "with_sub") : null;
+    const encodePreset = isEncode(task.type) ? activePresetOf(task.profile) : null;
     const ffmpegId = encodePreset?.vapoursynth?.ffmpeg_id ?? "";
     const ffmpegEntry = ffmpegId ? settings?.ffmpeg_paths?.find(item => item.id === ffmpegId) : undefined;
     const launched = {
@@ -405,6 +535,7 @@ export default function App() {
     };
     activeRef.current[mode] = launched;
     setActive(previous => ({ ...previous, [mode]: launched }));
+    startTaskLog(launched);
     if (mode === "encode") {
       startedAt.current = Date.now();
       setMetrics(emptyMetrics());
@@ -412,7 +543,7 @@ export default function App() {
     setTasks(previous => previous.map(item => item.id === task.id ? { ...item, status: "running", progress: 0 } : item));
     void api.runTask(launched).catch(error => {
       if (activeRef.current[mode]?.id !== task.id) return;
-      appendLog(task, "失败：" + String(error));
+      finishTaskLog(launched, "error", "失败：" + String(error));
       setTasks(previous => previous.map(item => item.id === task.id ? { ...item, status: "error" } : item));
       activeRef.current[mode] = null;
       setActive(previous => ({ ...previous, [mode]: null }));
@@ -439,8 +570,17 @@ export default function App() {
     const kinds = kind === "BOTH" ? ["SC", "TC"] as const : [kind];
     const added = episodes.flatMap(ep => kinds.map(type => makeTask(type, ep, suffix))).filter((task): task is QueueTask => task !== null);
     setTasks(previous => [...previous, ...added]);
-    updateProfile({ [kind === "NO_SUB" ? "last_ep_no_sub" : "last_ep"]: nextEpisode(episodes[episodes.length - 1]) });
-    setBatchOpen(false);
+    const nextEp = nextEpisode(episodes[episodes.length - 1]);
+    if (kind === "extract" || kind === "subset" || kind === "mux") {
+      updateProfile({ [`${kind}_ep`]: nextEp });
+    } else {
+      const epKey = kind === "NO_SUB" ? "last_ep_no_sub" : "last_ep";
+      const epPatch = !stateRef.current?.settings.ep_not_shared
+        ? { last_ep: nextEp, last_ep_no_sub: nextEp }
+        : { [epKey]: nextEp };
+      updateProfile(epPatch);
+    }
+    setBatchTarget(null);
   };
   const stop = () => setConfirmation({ title: "强制终止", description: workflow === "encode" ? "确定停止当前压制任务？未完成的压制输出会被清理，压制队列会被清空。" : "确定停止当前封装任务？", action: "确认终止", confirm: () => { setConfirmation(null); setQueueMode(previous => ({ ...previous, [workflow]: false })); void api.stopTask(workflow).catch(error => setNotice(String(error))); } });
   const remove = (id: string) => setTasks(previous => previous.filter(task => task.id !== id || task.status === "running"));
@@ -567,7 +707,7 @@ export default function App() {
       setSelectedProfiles([name]);
       setSelectionAnchor(name);
     }
-    setProfileName(name);
+    setProfileName(name); setNameDialog(null);
   };
   const submitName = (name: string) => {
     if (!state || !nameDialog) return;
@@ -621,6 +761,34 @@ export default function App() {
     }
     setProfileName(name); setNameDialog(null);
   };
+  const duplicateProfile = (name: string) => {
+    if (!state?.profiles[name]) return;
+    const copyName = duplicateName(name, Object.keys(state.profiles));
+    const copy = structuredClone(state.profiles[name]);
+    setState(previous => {
+      if (!previous?.profiles[name]) return previous;
+      const profiles = { ...previous.profiles, [copyName]: copy };
+      const owner = ownerGroupOf(previous, name);
+      let profile_groups = previous.profile_groups;
+      let profile_order = [...previous.profile_order];
+      if (owner && previous.profile_groups[owner]) {
+        const members = [...previous.profile_groups[owner].profile_order];
+        const idx = members.indexOf(name);
+        members.splice(idx >= 0 ? idx + 1 : members.length, 0, copyName);
+        profile_groups = { ...previous.profile_groups, [owner]: { ...previous.profile_groups[owner], profile_order: members } };
+        const flatIdx = profile_order.indexOf(name);
+        profile_order.splice(flatIdx >= 0 ? flatIdx + 1 : profile_order.length, 0, copyName);
+        profile_order = canonicalProfileOrder({ ...previous, profiles, profile_order, profile_groups }, profile_groups, previous.profile_group_order);
+      } else {
+        const flatIdx = profile_order.indexOf(name);
+        profile_order.splice(flatIdx >= 0 ? flatIdx + 1 : profile_order.length, 0, copyName);
+      }
+      return { ...previous, profiles, profile_order, profile_groups };
+    });
+    setProfileName(copyName);
+    setSelectedProfiles([copyName]);
+    setSelectionAnchor(copyName);
+  };
   const deleteProfile = (name: string) => setConfirmation({ title: "删除配置", description: "确定删除配置「" + name + "」？", action: "删除配置", confirm: () => {
     if (profileName === name) setProfileName([...profileNames, ...profileGroups.flatMap(group => group.profile_order)].find(item => item !== name) ?? "");
     setState(previous => {
@@ -659,13 +827,13 @@ export default function App() {
         <div className={"profile-list" + (activeDrag ? " is-dragging" : "")} aria-label="配置列表">
           <UngroupedDropZone empty={profileNames.length === 0} draggingProfile={activeDrag?.kind === "profile"} highlighted={dropTargetId === "ungrouped"}>
             <SortableContext items={profileNames} strategy={verticalListSortingStrategy}>
-              {profileNames.map(name => <SortableProfile key={name} name={name} active={name === profileName} selected={selectedProfiles.includes(name)} dragKind={activeDrag?.kind ?? null} select={event => selectProfile(name, event)} rename={() => setNameDialog({ target: name, kind: "profile" })} remove={() => deleteProfile(name)} />)}
+              {profileNames.map(name => <SortableProfile key={name} name={name} active={name === profileName} selected={selectedProfiles.includes(name)} dragKind={activeDrag?.kind ?? null} select={event => selectProfile(name, event)} rename={() => setNameDialog({ target: name, kind: "profile" })} duplicate={() => duplicateProfile(name)} remove={() => deleteProfile(name)} />)}
             </SortableContext>
           </UngroupedDropZone>
           <SortableContext items={profileGroups.map(group => `group:${group.id}`)} strategy={verticalListSortingStrategy}>
             {profileGroups.map(group => <SortableContext key={group.id} items={group.profile_order} strategy={verticalListSortingStrategy}>
               <ProfileGroupRow group={group} dragKind={activeDrag?.kind ?? null} dropHighlight={dropTargetId === `group-drop:${group.id}` || dropTargetId === `group-empty:${group.id}`} toggle={() => setState(previous => previous && { ...previous, profile_groups: { ...previous.profile_groups, [group.id]: { ...group, collapsed: !group.collapsed } } })} rename={() => setNameDialog({ target: group.id, kind: "group" })} remove={() => deleteGroup(group.id)}>
-                {group.profile_order.filter(name => state.profiles[name]).map(name => <SortableProfile key={name} name={name} grouped active={name === profileName} selected={selectedProfiles.includes(name)} dragKind={activeDrag?.kind ?? null} select={event => selectProfile(name, event)} rename={() => setNameDialog({ target: name, kind: "profile" })} remove={() => deleteProfile(name)} />)}
+                {group.profile_order.filter(name => state.profiles[name]).map(name => <SortableProfile key={name} name={name} grouped active={name === profileName} selected={selectedProfiles.includes(name)} dragKind={activeDrag?.kind ?? null} select={event => selectProfile(name, event)} rename={() => setNameDialog({ target: name, kind: "profile" })} duplicate={() => duplicateProfile(name)} remove={() => deleteProfile(name)} />)}
               </ProfileGroupRow>
             </SortableContext>)}
           </SortableContext>
@@ -688,14 +856,14 @@ export default function App() {
       </div></div>
     </aside>
     <main className="main-content">
-      {profile ? workflow === "encode" ? <EncodeWorkspace key="encode" profile={profile} update={updateProfile} browse={browse} paramHeights={{ filter: state.settings.param_height_filter ?? 40, crf: state.settings.param_height_crf, twoPass: state.settings.param_height_two_pass }} onParamHeightChange={(key, height) => updateSettings({ [key]: height })} vspipePath={state.settings.vspipe_path} ffmpegPaths={state.settings.ffmpeg_paths} onNotice={setNotice} add={add} batch={() => setBatchOpen(true)} /> : <MuxWorkspace key="mux" profile={profile} update={updateProfile} browse={browse} paramHeights={{ filter: state.settings.param_height_filter ?? 40, crf: state.settings.param_height_crf, twoPass: state.settings.param_height_two_pass }} onParamHeightChange={(key, height) => updateSettings({ [key]: height })} add={add} start={startDirect} running={running} /> : <div className="empty-state">从左侧新建配置，开始处理视频。</div>}
+      {profile ? workflow === "encode" ? <EncodeWorkspace key="encode" profile={profile} update={updateProfile} browse={browse} paramHeights={{ filter: state.settings.param_height_filter ?? 40, crf: state.settings.param_height_crf, twoPass: state.settings.param_height_two_pass }} onParamHeightChange={(key, height) => updateSettings({ [key]: height })} vspipePath={state.settings.vspipe_path} ffmpegPaths={state.settings.ffmpeg_paths} onNotice={setNotice} add={add} batch={subEnabled => setBatchTarget({ kind: "encode", subEnabled })} /> : <MuxWorkspace key="mux" profile={profile} update={updateProfile} browse={browse} paramHeights={{ filter: state.settings.param_height_filter ?? 40, crf: state.settings.param_height_crf, twoPass: state.settings.param_height_two_pass }} onParamHeightChange={(key, height) => updateSettings({ [key]: height })} add={add} start={startDirect} batch={kind => setBatchTarget({ kind })} running={running} /> : <div className="empty-state">从左侧新建配置，开始处理视频。</div>}
       <div className="bottom-grid"><QueuePanel queues={visibleTasks} reorder={reorder} remove={remove} clear={clear} controls={workflow === "mux" ? controls : undefined} />
-        {workflow === "encode" ? <EncodeLogPanel metrics={metrics} log={logs.encode} clear={() => setLogs(previous => ({ ...previous, encode: [] }))} controls={controls} /> : <MuxLogPanel muxLog={logs.mux} subsetLog={logs.subset} clearMux={() => setLogs(previous => ({ ...previous, mux: [] }))} clearSubset={() => setLogs(previous => ({ ...previous, subset: [] }))} />}
+        {workflow === "encode" ? <EncodeLogPanel metrics={metrics} entries={taskLogs.encode} onToggle={id => toggleTaskLog("encode", id)} onClearTask={id => clearTaskLog("encode", id)} onClearAll={() => clearAllLogs("encode")} controls={controls} /> : <MuxLogPanel muxEntries={taskLogs.mux} subsetEntries={taskLogs.subset} onToggle={toggleTaskLog} onClearTask={clearTaskLog} onClearAll={clearAllLogs} />}
       </div>
     </main>
     {nameDialog && <NameDialog target={nameDialog.target} kind={nameDialog.kind} initialName={nameDialog.kind === "group" && nameDialog.target ? state.profile_groups[nameDialog.target]?.name : undefined} names={nameDialog.kind === "group" ? profileGroups.map(group => group.name) : Object.keys(state.profiles)} close={() => setNameDialog(null)} submit={submitName} />}
     {confirmation && <ConfirmDialog {...confirmation} close={() => setConfirmation(null)} />}
-    {batchOpen && <BatchDialog close={() => setBatchOpen(false)} submit={batch} />}
+    {batchTarget && <BatchDialog target={batchTarget} close={() => setBatchTarget(null)} submit={batch} />}
     {settingsOpen && <SettingsDialog settings={state.settings} close={() => setSettingsOpen(false)} save={saveSettings} />}
   </div><Toaster theme={dark ? "dark" : "light"} position="bottom-center" closeButton /></>;
 }

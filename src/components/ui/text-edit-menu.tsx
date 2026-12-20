@@ -8,14 +8,19 @@ import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator,
 type TextControl = HTMLInputElement | HTMLTextAreaElement;
 export function TextEditMenu({ target, children, clear }: { target: RefObject<TextControl | null>; children: ReactElement; clear?: () => void }) {
   const selection = useRef({ start: 0, end: 0 });
+  const interactedOutside = useRef(false);
   const [selected, setSelected] = useState(false);
   const [readOnly, setReadOnly] = useState(false);
   const capture = () => {
     const input = target.current;
     if (!input) return;
-    selection.current = { start: input.selectionStart ?? 0, end: input.selectionEnd ?? 0 };
-    setSelected(selection.current.start !== selection.current.end);
-    setReadOnly(input.readOnly || input.disabled);
+    const start = input.selectionStart ?? 0;
+    const end = input.selectionEnd ?? 0;
+    selection.current = { start, end };
+    const nextSelected = start !== end;
+    const nextReadOnly = input.readOnly || input.disabled;
+    setSelected(previous => previous === nextSelected ? previous : nextSelected);
+    setReadOnly(previous => previous === nextReadOnly ? previous : nextReadOnly);
   };
   const restore = () => {
     const input = target.current;
@@ -41,9 +46,15 @@ export function TextEditMenu({ target, children, clear }: { target: RefObject<Te
       capture();
     } catch (error) { toast.error("编辑操作失败：" + String(error)); }
   };
-  return <ContextMenu onOpenChange={open => { if (open) capture(); }}>
+  return <ContextMenu modal={false} onOpenChange={open => { if (open) { interactedOutside.current = false; capture(); } }}>
     <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-    <ContextMenuContent onCloseAutoFocus={event => { event.preventDefault(); restore(); }}>
+    <ContextMenuContent
+      onInteractOutside={() => { interactedOutside.current = true; }}
+      onCloseAutoFocus={event => {
+        event.preventDefault();
+        if (!interactedOutside.current) restore();
+      }}
+    >
       <ContextMenuItem disabled={readOnly} onSelect={() => void edit("undo")}><Undo2 />撤销<ContextMenuShortcut>Ctrl+Z</ContextMenuShortcut></ContextMenuItem>
       <ContextMenuSeparator />
       <ContextMenuItem disabled={readOnly || !selected} onSelect={() => void edit("cut")}><Scissors />剪切<ContextMenuShortcut>Ctrl+X</ContextMenuShortcut></ContextMenuItem>

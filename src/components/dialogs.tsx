@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { FolderOpen, Plus, RotateCcw, Trash2 } from "lucide-react";
 import { api } from "../api";
 import type { EncodePreset, FfmpegEntry, Settings, VapourSynthConfig } from "../types";
-import { DEFAULT_VS_FFMPEG_INPUT_ARGS, DEFAULT_VSPIPE_ARGS, defaultPresets, newPreset, nextFfmpegName, nextPresetName, normalizeFfmpegPaths, normalizeVapourSynth } from "../state";
+import { DEFAULT_VS_FFMPEG_INPUT_ARGS, DEFAULT_VSPIPE_ARGS, defaultPresets, duplicateName, newPreset, nextFfmpegName, nextPresetName, normalizeFfmpegPaths, normalizeVapourSynth } from "../state";
 import { Check, FfmpegPicker, Field, Parameters, PresetBar, Segmented, VapourSynthBar } from "./fields";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -68,7 +68,16 @@ export function ManagedPresetBar({ presets, value, onSelect, onPresetsChange, la
       onChange={onSelect}
       onAdd={() => setNameDialog({ target: null, initialName: nextPresetName(presets) })}
       onRename={preset => setNameDialog({ target: preset, initialName: preset.name })}
+      onDuplicate={preset => {
+        const copyName = duplicateName(preset.name, presets.map(item => item.name));
+        const copy: EncodePreset = { ...structuredClone(preset), id: `preset-${crypto.randomUUID()}`, name: copyName };
+        const index = presets.findIndex(item => item.id === preset.id);
+        const next = [...presets];
+        next.splice(index >= 0 ? index + 1 : next.length, 0, copy);
+        onPresetsChange(next, copy.id);
+      }}
       onDelete={preset => { if (presets.length > 1) setDeleteTarget(preset); }}
+      onReorder={next => onPresetsChange(next, value)}
     />
     {nameDialog && <NameDialog
       target={nameDialog.target ? nameDialog.target.id : null}
@@ -241,13 +250,24 @@ export function VapourSynthDialog({ value, vspipePath, ffmpegPaths, hasSubtitleM
   </DialogContent></Dialog>;
 }
 
-export type BatchKind = "SC" | "TC" | "BOTH" | "NO_SUB";
-export function BatchDialog({ close, submit }: { close: () => void; submit: (episodes: string[], kind: BatchKind, suffix: string) => void }) {
+export type BatchKind = "SC" | "TC" | "BOTH" | "NO_SUB" | "extract" | "subset" | "mux";
+export type BatchTarget = { kind: "encode"; subEnabled: boolean } | { kind: "extract" | "subset" | "mux" };
+const BATCH_TITLES: Record<BatchTarget["kind"], string> = {
+  encode: "批量添加多集",
+  extract: "批量添加提取任务",
+  subset: "批量添加子集任务",
+  mux: "批量添加混流任务",
+};
+export function BatchDialog({ target, close, submit }: { target: BatchTarget; close: () => void; submit: (episodes: string[], kind: BatchKind, suffix: string) => void }) {
   const { open, dismiss } = useDialogMotion(close);
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
   const [suffix, setSuffix] = useState("");
   const [error, setError] = useState("");
+  const showSuffix = target.kind === "encode" || target.kind === "mux";
+  const singleKind: BatchKind | null = target.kind === "encode"
+    ? (target.subEnabled ? null : "NO_SUB")
+    : target.kind;
   const add = (kind: BatchKind) => {
     const s = start.trim(), e = end.trim();
     if (!s || !e) return setError("请输入起始和结束集数");
@@ -255,14 +275,28 @@ export function BatchDialog({ close, submit }: { close: () => void; submit: (epi
     const a = Number(s), b = Number(e), count = Math.abs(b - a) + 1;
     if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || count > 10000) return setError("每次最多添加 10000 集");
     const width = Math.max(s.length, e.length);
-    dismiss(() => submit(Array.from({ length: count }, (_, i) => String(Math.min(a, b) + i).padStart(width, "0")), kind, suffix.trim()));
+    dismiss(() => submit(Array.from({ length: count }, (_, i) => String(Math.min(a, b) + i).padStart(width, "0")), kind, showSuffix ? suffix.trim() : ""));
   };
   return <Dialog open={open} onOpenChange={value => !value && dismiss()}><DialogContent className="batch-dialog">
-    <DialogTitle>批量添加多集</DialogTitle><DialogDescription className="sr-only">设置集数范围，选择要加入队列的字幕类型。</DialogDescription>
-    <div className="range-fields"><Input aria-label="起始集数" value={start} onChange={event => setStart(event.target.value)} placeholder="01" /><span>~</span><Input aria-label="结束集数" value={end} onChange={event => setEnd(event.target.value)} placeholder="12" /></div>
-    <Field label="后缀（可选）" value={suffix} onChange={setSuffix} placeholder="[V2]" />
-    {error && <p className="form-error" role="alert">{error}</p>}
-    <div className="dialog-actions"><Button variant="outline" onClick={() => add("SC")}>简体</Button><Button variant="outline" onClick={() => add("TC")}>繁体</Button><Button onClick={() => add("BOTH")}>简繁</Button><Button variant="outline" onClick={() => add("NO_SUB")}>无字幕</Button></div>
+    <DialogTitle>{BATCH_TITLES[target.kind]}</DialogTitle><DialogDescription className="sr-only">设置集数范围，批量添加任务到队列。</DialogDescription>
+    <form onSubmit={event => {
+      event.preventDefault();
+      if (singleKind) add(singleKind);
+    }}>
+      <div className="range-fields"><Input autoFocus aria-label="起始集数" value={start} onChange={event => { setStart(event.target.value); setError(""); }} placeholder="01" /><span>~</span><Input aria-label="结束集数" value={end} onChange={event => { setEnd(event.target.value); setError(""); }} placeholder="12" /></div>
+      {showSuffix && <Field label="后缀（可选）" value={suffix} onChange={setSuffix} placeholder="[V2]" />}
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <div className="dialog-actions">
+        {target.kind === "encode" && target.subEnabled ? <>
+          <Button type="button" variant="outline" onClick={() => add("SC")}>简体</Button>
+          <Button type="button" variant="outline" onClick={() => add("TC")}>繁体</Button>
+          <Button type="button" onClick={() => add("BOTH")}>简繁</Button>
+        </> : <>
+          <Button type="button" variant="outline" onClick={() => dismiss()}>取消</Button>
+          <Button type="submit">{target.kind === "encode" ? "添加任务" : "加入队列"}</Button>
+        </>}
+      </div>
+    </form>
   </DialogContent></Dialog>;
 }
 
@@ -366,6 +400,7 @@ export function SettingsDialog({ settings, close, save }: { settings: Settings; 
             />
             <span className="grow" />
             <div className="params-toggles">
+              <Check label="启用字幕" checked={current.enable_sub} onChange={enable_sub => updateCurrentPreset({ enable_sub })} />
               <Check label="启用 VapourSynth" checked={vs.enabled} onChange={enabled => updateCurrentPreset({ vapoursynth: { ...vs, enabled } })} />
               <Check label="启用 2-Pass Mode" checked={current.enable_2pass} onChange={enable_2pass => updateCurrentPreset({ enable_2pass })} />
             </div>
@@ -377,7 +412,7 @@ export function SettingsDialog({ settings, close, save }: { settings: Settings; 
             onBrowseVpy={() => void pickDefaultVpy()}
             onOpenSettings={() => setVsDialogOpen(true)}
           />}
-          <Parameters value={current} height={current.enable_2pass ? draft.param_height_two_pass : draft.param_height_crf} onHeightChange={height => updateParamHeight(current.enable_2pass ? "param_height_two_pass" : "param_height_crf", height)} filterHeight={draft.param_height_filter ?? 40} onFilterHeightChange={height => updateParamHeight("param_height_filter", height)} onChange={patch => updateCurrentPreset(patch)} filterPlaceholder="留空使用默认，有字幕模式支持 <sub> 占位符（未写将自动追加字幕）" />
+          <Parameters value={current} height={current.enable_2pass ? draft.param_height_two_pass : draft.param_height_crf} onHeightChange={height => updateParamHeight(current.enable_2pass ? "param_height_two_pass" : "param_height_crf", height)} filterHeight={draft.param_height_filter ?? 40} onFilterHeightChange={height => updateParamHeight("param_height_filter", height)} onChange={patch => updateCurrentPreset(patch)} filterPlaceholder={current.enable_sub ? "留空默认 subtitles='<sub>'，示例：setparams=...,ass='<sub>'" : "留空不启用，示例：scale=1920:1080 或 -vf \"...\""} />
         </div>}
       </div>
     </div>
@@ -386,7 +421,7 @@ export function SettingsDialog({ settings, close, save }: { settings: Settings; 
       value={vs}
       vspipePath={draft.vspipe_path}
       ffmpegPaths={draft.ffmpeg_paths}
-      hasSubtitleMode={true}
+      hasSubtitleMode={current.enable_sub}
       sample={{ src: "input.mkv", ep: "01", subName: "01.zh-hans.ass", subPath: "01.zh-hans.ass", output: "output_01.mkv", filter: current.filter, crf: current.crf, pass1: current.pass1, pass2: current.pass2, enable2Pass: current.enable_2pass }}
       close={() => setVsDialogOpen(false)}
       submit={next => { updateCurrentPreset({ vapoursynth: next }); setVsDialogOpen(false); }}

@@ -16,28 +16,38 @@ export const defaultVapourSynth = (): VapourSynthConfig => ({
   ffmpeg_id: "",
 });
 
-export const emptyParams = (): ParamSet => ({
+export const emptyParams = (enableSub = true): ParamSet => ({
   filter: "",
   crf: "",
   pass1: "",
   pass2: "",
+  enable_sub: enableSub,
   enable_2pass: false,
   vapoursynth: defaultVapourSynth(),
 });
 
-export const newPreset = (name: string, id = `preset-${crypto.randomUUID()}`): EncodePreset => ({
+export const newPreset = (name: string, id = `preset-${crypto.randomUUID()}`, enableSub = true): EncodePreset => ({
   id,
   name,
-  ...emptyParams(),
+  ...emptyParams(enableSub),
 });
 
-export const defaultPresets = (): EncodePreset[] => [newPreset("配置1", "preset-1")];
+export const defaultPresets = (enableSub = true): EncodePreset[] => [newPreset("配置1", "preset-1", enableSub)];
 
 export function nextPresetName(presets: readonly Pick<EncodePreset, "name">[]): string {
   const existing = new Set(presets.map(preset => preset.name.trim()));
   let index = 1;
   while (existing.has(`配置${index}`)) index++;
   return `配置${index}`;
+}
+
+export function duplicateName(base: string, existing: Iterable<string>): string {
+  const taken = new Set(existing);
+  const first = `${base}_复制`;
+  if (!taken.has(first)) return first;
+  let index = 2;
+  while (taken.has(`${base}_复制${index}`)) index++;
+  return `${base}_复制${index}`;
 }
 
 export function nextFfmpegName(entries: readonly Pick<FfmpegEntry, "name">[]): string {
@@ -69,14 +79,15 @@ export function normalizeVapourSynth(raw: unknown): VapourSynthConfig {
   };
 }
 
-export function normalizeParams(raw: unknown): ParamSet {
+export function normalizeParams(raw: unknown, defaultEnableSub = true): ParamSet {
   const obj = asRecord(raw);
-  if (!obj) return emptyParams();
+  if (!obj) return emptyParams(defaultEnableSub);
   return {
     filter: stringOr(obj.filter, ""),
     crf: stringOr(obj.crf, ""),
     pass1: stringOr(obj.pass1, ""),
     pass2: stringOr(obj.pass2, ""),
+    enable_sub: typeof obj.enable_sub === "boolean" ? obj.enable_sub : defaultEnableSub,
     enable_2pass: obj.enable_2pass === true,
     vapoursynth: normalizeVapourSynth(obj.vapoursynth),
   };
@@ -94,10 +105,26 @@ function hasParamContent(params: ParamSet): boolean {
   );
 }
 
+function paramsContentEqual(a: ParamSet, b: ParamSet): boolean {
+  return a.filter === b.filter
+    && a.crf === b.crf
+    && a.pass1 === b.pass1
+    && a.pass2 === b.pass2
+    && a.enable_2pass === b.enable_2pass
+    && a.vapoursynth.enabled === b.vapoursynth.enabled
+    && a.vapoursynth.mode === b.vapoursynth.mode
+    && a.vapoursynth.vpy_path === b.vapoursynth.vpy_path
+    && a.vapoursynth.vpy_script === b.vapoursynth.vpy_script
+    && a.vapoursynth.vspipe_args === b.vapoursynth.vspipe_args
+    && a.vapoursynth.ffmpeg_input_args === b.vapoursynth.ffmpeg_input_args
+    && a.vapoursynth.ffmpeg_id === b.vapoursynth.ffmpeg_id;
+}
+
 export function migrateLegacyMatrix(
   rawMatrix: unknown,
   selectedHw = "CPU",
   selectedCodec = "X264",
+  defaultEnableSub = true,
 ): { presets: EncodePreset[]; selectedId: string } {
   const matrix = asRecord(rawMatrix);
   const presets: EncodePreset[] = [];
@@ -116,7 +143,7 @@ export function migrateLegacyMatrix(
         ...Object.keys(inner).filter(codec => !(LEGACY_CODECS as readonly string[]).includes(codec)).sort(),
       ];
       for (const codec of codecOrder) {
-        const params = normalizeParams(inner[codec]);
+        const params = normalizeParams(inner[codec], defaultEnableSub);
         if (!hasParamContent(params)) continue;
         const baseName = `${hw} ${codec}`.trim() || "配置";
         let name = baseName;
@@ -129,12 +156,12 @@ export function migrateLegacyMatrix(
       }
     }
   }
-  if (presets.length === 0) return { presets: defaultPresets(), selectedId: "preset-1" };
+  if (presets.length === 0) return { presets: defaultPresets(defaultEnableSub), selectedId: "preset-1" };
   return { presets, selectedId: selectedId || presets[0].id };
 }
 
-export function normalizePresetList(raw: unknown): EncodePreset[] {
-  if (!Array.isArray(raw)) return defaultPresets();
+export function normalizePresetList(raw: unknown, defaultEnableSub = true): EncodePreset[] {
+  if (!Array.isArray(raw)) return defaultPresets(defaultEnableSub);
   const presets: EncodePreset[] = [];
   const usedIds = new Set<string>();
   const usedNames = new Set<string>();
@@ -151,14 +178,89 @@ export function normalizePresetList(raw: unknown): EncodePreset[] {
     const rawName = stringOr(obj.name, "").trim();
     let name = rawName || nextPresetName(presets);
     if (usedNames.has(name)) {
+      const base = name;
       let suffix = 2;
-      while (usedNames.has(`${name} (${suffix})`)) suffix++;
-      name = `${name} (${suffix})`;
+      while (usedNames.has(`${base} (${suffix})`)) suffix++;
+      name = `${base} (${suffix})`;
     }
     usedNames.add(name);
-    presets.push({ id, name, ...normalizeParams(obj) });
+    presets.push({ id, name, ...normalizeParams(obj, defaultEnableSub) });
   }
-  return presets.length > 0 ? presets : defaultPresets();
+  return presets.length > 0 ? presets : defaultPresets(defaultEnableSub);
+}
+
+function mergeSplitPresets(
+  withSub: readonly EncodePreset[],
+  selectedWithSub: string,
+  noSub: readonly EncodePreset[],
+  selectedNoSub: string,
+  wasSubMode: boolean,
+): { presets: EncodePreset[]; selectedId: string } {
+  const activeWithSub = withSub.filter(hasParamContent);
+  const activeNoSub = noSub.filter(hasParamContent);
+  if (activeWithSub.length === 0 && activeNoSub.length === 0) {
+    return { presets: defaultPresets(wasSubMode), selectedId: "preset-1" };
+  }
+
+  const withByName = new Map(activeWithSub.map(preset => [preset.name, preset]));
+  const noByName = new Map(activeNoSub.map(preset => [preset.name, preset]));
+  const merged: EncodePreset[] = [];
+  const usedIds = new Set<string>();
+  const usedNames = new Set<string>();
+  const dedupedNoSubIds = new Set<string>();
+  const withIdMap = new Map<string, string>();
+  const noIdMap = new Map<string, string>();
+
+  const allocId = (preferred: string) => {
+    let id = preferred.trim();
+    if (!id || usedIds.has(id)) {
+      let n = merged.length + 1;
+      while (usedIds.has(`preset-${n}`)) n++;
+      id = `preset-${n}`;
+    }
+    usedIds.add(id);
+    return id;
+  };
+  const allocName = (preferred: string) => {
+    const base = preferred.trim() || nextPresetName(merged);
+    let name = base;
+    let suffix = 2;
+    while (usedNames.has(name)) name = `${base} (${suffix++})`;
+    usedNames.add(name);
+    return name;
+  };
+
+  for (const preset of activeWithSub) {
+    const counterpart = noByName.get(preset.name);
+    if (counterpart && paramsContentEqual(preset, counterpart)) {
+      const id = allocId(preset.id);
+      const name = allocName(preset.name);
+      merged.push({ ...preset, id, name, enable_sub: wasSubMode });
+      withIdMap.set(preset.id, id);
+      noIdMap.set(counterpart.id, id);
+      dedupedNoSubIds.add(counterpart.id);
+    } else {
+      const id = allocId(preset.id);
+      const name = allocName(counterpart ? `[有字幕]${preset.name}` : preset.name);
+      merged.push({ ...preset, id, name, enable_sub: true });
+      withIdMap.set(preset.id, id);
+    }
+  }
+
+  for (const preset of activeNoSub) {
+    if (dedupedNoSubIds.has(preset.id)) continue;
+    const conflict = withByName.has(preset.name);
+    const id = allocId(preset.id);
+    const name = allocName(conflict ? `[无字幕]${preset.name}` : preset.name);
+    merged.push({ ...preset, id, name, enable_sub: false });
+    noIdMap.set(preset.id, id);
+  }
+
+  const selectedId = wasSubMode
+    ? (withIdMap.get(selectedWithSub) ?? (activeWithSub[0] ? withIdMap.get(activeWithSub[0].id) : undefined) ?? merged[0].id)
+    : (noIdMap.get(selectedNoSub) ?? (activeNoSub[0] ? noIdMap.get(activeNoSub[0].id) : undefined) ?? merged[0].id);
+
+  return { presets: merged, selectedId };
 }
 
 export function normalizeFfmpegPaths(raw: unknown): FfmpegEntry[] {
@@ -182,41 +284,76 @@ export function normalizeFfmpegPaths(raw: unknown): FfmpegEntry[] {
 }
 
 const LEGACY_PROFILE_KEYS = [
+  "encode_presets_with_sub", "encode_presets_no_sub",
+  "selected_preset_with_sub", "selected_preset_no_sub",
   "param_matrix_with_sub", "param_matrix_no_sub", "param_matrix",
   "selected_hw_with_sub", "selected_hw_no_sub", "selected_hw",
   "selected_codec_with_sub", "selected_codec_no_sub", "selected_codec",
   "params_crf", "params_pass1", "params_pass2", "enable_2pass",
 ] as const;
 
+function legacyFlatMatrix(raw: Record<string, unknown>): unknown {
+  if (raw.params_crf !== undefined || raw.params_pass1 !== undefined || raw.params_pass2 !== undefined || raw.enable_2pass !== undefined) {
+    return {
+      CPU: {
+        X264: {
+          crf: raw.params_crf ?? "",
+          pass1: raw.params_pass1 ?? "",
+          pass2: raw.params_pass2 ?? "",
+          enable_2pass: raw.enable_2pass ?? false,
+        },
+      },
+    };
+  }
+  return undefined;
+}
+
 export function normalizeProfile(raw: Record<string, unknown>): Profile {
   const base: Record<string, unknown> = { ...newProfile(), ...raw };
-  for (const suffix of ["with_sub", "no_sub"] as const) {
-    const presetsKey = `encode_presets_${suffix}`;
-    const selectedKey = `selected_preset_${suffix}`;
-    if (Array.isArray(raw[presetsKey])) {
-      const presets = normalizePresetList(raw[presetsKey]);
-      const wanted = stringOr(raw[selectedKey], "");
-      base[presetsKey] = presets;
-      base[selectedKey] = presets.some(preset => preset.id === wanted) ? wanted : presets[0].id;
+  const wasSubMode = raw.has_subtitle_mode !== false;
+  if (Array.isArray(raw.encode_presets)) {
+    const presets = normalizePresetList(raw.encode_presets, wasSubMode);
+    const wanted = stringOr(raw.selected_preset, "");
+    const selected = presets.find(preset => preset.id === wanted) ?? presets[0];
+    base.encode_presets = presets;
+    base.selected_preset = selected.id;
+    base.has_subtitle_mode = selected.enable_sub;
+  } else {
+    const hasSplitSource = Array.isArray(raw.encode_presets_with_sub)
+      || Array.isArray(raw.encode_presets_no_sub)
+      || raw.param_matrix_with_sub !== undefined
+      || raw.param_matrix_no_sub !== undefined;
+    if (hasSplitSource) {
+      const readSide = (suffix: "with_sub" | "no_sub", enableSub: boolean) => {
+        const presetsKey = `encode_presets_${suffix}`;
+        const selectedKey = `selected_preset_${suffix}`;
+        if (Array.isArray(raw[presetsKey])) {
+          const presets = normalizePresetList(raw[presetsKey], enableSub);
+          const wanted = stringOr(raw[selectedKey], "");
+          const selectedId = presets.some(preset => preset.id === wanted) ? wanted : presets[0].id;
+          return { presets, selectedId };
+        }
+        const sourceMatrix = raw[`param_matrix_${suffix}`] ?? raw.param_matrix ?? legacyFlatMatrix(raw);
+        const selectedHw = stringOr(raw[`selected_hw_${suffix}`] ?? raw.selected_hw, "CPU");
+        const selectedCodec = stringOr(raw[`selected_codec_${suffix}`] ?? raw.selected_codec, "X264");
+        return migrateLegacyMatrix(sourceMatrix, selectedHw, selectedCodec, enableSub);
+      };
+      const withSide = readSide("with_sub", true);
+      const noSide = readSide("no_sub", false);
+      const merged = mergeSplitPresets(withSide.presets, withSide.selectedId, noSide.presets, noSide.selectedId, wasSubMode);
+      const selected = merged.presets.find(preset => preset.id === merged.selectedId) ?? merged.presets[0];
+      base.encode_presets = merged.presets;
+      base.selected_preset = selected.id;
+      base.has_subtitle_mode = selected.enable_sub;
     } else {
-      let sourceMatrix = raw[`param_matrix_${suffix}`] ?? raw.param_matrix;
-      if (!sourceMatrix && (raw.params_crf !== undefined || raw.params_pass1 !== undefined || raw.params_pass2 !== undefined || raw.enable_2pass !== undefined)) {
-        sourceMatrix = {
-          CPU: {
-            X264: {
-              crf: raw.params_crf ?? "",
-              pass1: raw.params_pass1 ?? "",
-              pass2: raw.params_pass2 ?? "",
-              enable_2pass: raw.enable_2pass ?? false,
-            },
-          },
-        };
-      }
-      const selectedHw = stringOr(raw[`selected_hw_${suffix}`] ?? raw.selected_hw, "CPU");
-      const selectedCodec = stringOr(raw[`selected_codec_${suffix}`] ?? raw.selected_codec, "X264");
-      const migrated = migrateLegacyMatrix(sourceMatrix, selectedHw, selectedCodec);
-      base[presetsKey] = migrated.presets;
-      base[selectedKey] = migrated.selectedId;
+      const sourceMatrix = raw.param_matrix ?? legacyFlatMatrix(raw);
+      const selectedHw = stringOr(raw.selected_hw, "CPU");
+      const selectedCodec = stringOr(raw.selected_codec, "X264");
+      const migrated = migrateLegacyMatrix(sourceMatrix, selectedHw, selectedCodec, wasSubMode);
+      const selected = migrated.presets.find(preset => preset.id === migrated.selectedId) ?? migrated.presets[0];
+      base.encode_presets = migrated.presets;
+      base.selected_preset = selected.id;
+      base.has_subtitle_mode = selected.enable_sub;
     }
   }
   for (const key of LEGACY_PROFILE_KEYS) delete base[key];
@@ -239,22 +376,21 @@ export function normalizeSettings(raw: unknown): Settings {
   return merged as unknown as Settings;
 }
 
-export function activePresetOf(profile: Profile, mode: "with_sub" | "no_sub"): EncodePreset {
-  const presets = mode === "no_sub" ? profile.encode_presets_no_sub : profile.encode_presets_with_sub;
-  const selectedId = mode === "no_sub" ? profile.selected_preset_no_sub : profile.selected_preset_with_sub;
-  return presets.find(preset => preset.id === selectedId) ?? presets[0] ?? defaultPresets()[0];
+export function activePresetOf(profile: Profile): EncodePreset {
+  const presets = profile.encode_presets?.length ? profile.encode_presets : defaultPresets();
+  return presets.find(preset => preset.id === profile.selected_preset) ?? presets[0] ?? defaultPresets()[0];
 }
 
 export function newProfile(defaults = defaultPresets()): Profile {
   const normalized = normalizePresetList(structuredClone(defaults));
-  const firstId = normalized[0].id;
+  const first = normalized[0];
   return {
-    has_subtitle_mode: true, source_dir_with_sub: "", output_dir_with_sub: "", source_dir_no_sub: "", output_dir_no_sub: "",
+    has_subtitle_mode: first.enable_sub, source_dir_with_sub: "", output_dir_with_sub: "", source_dir_no_sub: "", output_dir_no_sub: "",
     source_temp: "", sub_dir: "", sub_sc: "<ep>.zh-hans.ass", sub_tc: "<ep>.zh-hant.ass", out_sc: "", out_tc: "", source_no_sub: "", out_no_sub: "",
     last_ep: "01", last_ep_no_sub: "01",
-    selected_preset_with_sub: firstId, selected_preset_no_sub: firstId,
+    selected_preset: first.id,
     suffix_enabled_with_sub: false, suffix_enabled_no_sub: false, suffix_with_sub: "[V2]", suffix_no_sub: "[V2]",
-    encode_presets_with_sub: structuredClone(normalized), encode_presets_no_sub: structuredClone(normalized),
+    encode_presets: structuredClone(normalized),
     extract_source_dir: "", extract_source_name: "", extract_output_dir: "", extract_output_name: "", extract_ep: "01", extract_chapter_file: "",
     extract_no_subs: false, extract_no_fonts: false, extract_no_chapters: false, extract_keep_only_av: false, extract_remove_names: false,
     subset_sub_dir: "", subset_font_dir: "", subset_ep: "01", subset_sub_sc: "<ep>.zh-hans.ass", subset_sub_tc: "<ep>.zh-hant.ass",

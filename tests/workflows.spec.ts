@@ -69,14 +69,25 @@ test("light and dark layouts match the original panel structure", async ({ page 
   await expect(page.getByLabel("子集日志", { exact: true })).toBeVisible();
 });
 
-test("edits save immediately, custom presets support CRUD and legacy selectors are gone", async ({ page }) => {
+test("edits save immediately, custom presets support CRUD, drag reorder, duplicate and legacy selectors are gone", async ({ page }) => {
   await loaded(page);
   for (const legacy of ["CPU", "QSV", "NVENC", "VCN", "X264", "X265", "X266", "AV1"]) {
     await expect(page.getByRole("radio", { name: legacy, exact: true })).toHaveCount(0);
   }
+  await expect(page.getByRole("radio", { name: "有字幕", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("radio", { name: "无字幕", exact: true })).toHaveCount(0);
+  await expect(page.getByLabel("启用字幕", { exact: true })).toBeChecked();
+
+  const subBox = await page.getByLabel("启用字幕", { exact: true }).boundingBox();
+  const vsBox = await page.getByLabel("启用 VapourSynth", { exact: true }).boundingBox();
+  const passBox = await page.getByLabel("启用 2-Pass Mode", { exact: true }).boundingBox();
+  expect(subBox!.x).toBeLessThan(vsBox!.x);
+  expect(vsBox!.x).toBeLessThan(passBox!.x);
+
   await expect(page.getByRole("radio", { name: "配置1", exact: true })).toHaveAttribute("data-state", "on");
   await expect.poll(async () => (await page.locator(".preset-bar .segmented-indicator").boundingBox())?.width ?? 0).toBeGreaterThan(20);
   await page.getByRole("radio", { name: "配置1", exact: true }).click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "复制配置" })).toBeVisible();
   await expect(page.getByRole("menuitem", { name: "删除配置" })).toHaveAttribute("data-disabled", "");
   await page.keyboard.press("Escape");
 
@@ -86,6 +97,16 @@ test("edits save immediately, custom presets support CRUD and legacy selectors a
   await page.getByLabel("启用 2-Pass Mode", { exact: true }).check();
   await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("setparams=color_primaries=bt709,ass='<sub>'");
   await page.getByLabel("Pass 1 参数", { exact: true }).fill("-b:v 4M -f null NUL");
+
+  // Duplicate preset via right-click context menu.
+  await page.getByRole("radio", { name: "配置1", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "复制配置" }).click();
+  await expect(page.getByRole("radio", { name: "配置1_复制", exact: true })).toHaveAttribute("data-state", "on");
+  await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("setparams=color_primaries=bt709,ass='<sub>'");
+  await expect(page.getByLabel("Pass 1 参数", { exact: true })).toHaveValue("-b:v 4M -f null NUL");
+  await page.getByRole("radio", { name: "配置1_复制", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除配置" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除配置" }).click();
 
   // Create preset via '+' with default name "配置2", duplicate check, then accept.
   await page.getByRole("button", { name: "新建参数配置", exact: true }).click();
@@ -98,7 +119,9 @@ test("edits save immediately, custom presets support CRUD and legacy selectors a
   await page.keyboard.press("Enter");
   await expect(page.getByRole("radio", { name: "配置2", exact: true })).toHaveAttribute("data-state", "on");
   await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("");
-  await page.getByLabel("视频滤镜", { exact: true }).fill("scale=1920:1080,ass='<sub>'");
+  await page.getByLabel("启用字幕", { exact: true }).uncheck();
+  await expect(page.getByLabel("源视频目录", { exact: true })).toHaveValue("");
+  await page.getByLabel("视频滤镜", { exact: true }).fill("scale=1280:-2");
 
   // Rename preset via right-click context menu.
   await page.getByRole("radio", { name: "配置2", exact: true }).click({ button: "right" });
@@ -107,33 +130,41 @@ test("edits save immediately, custom presets support CRUD and legacy selectors a
   await page.keyboard.press("Enter");
   await expect(page.getByRole("radio", { name: "高画质 x265", exact: true })).toHaveAttribute("data-state", "on");
 
+  // Drag-reorder presets horizontally and verify persistence.
+  const presetRadios = page.locator('.preset-strip [role="radio"]');
+  await expect(presetRadios).toHaveText(["配置1", "高画质 x265"]);
+  const firstBox = await presetRadios.first().boundingBox();
+  const secondBox = await presetRadios.last().boundingBox();
+  await page.mouse.move(firstBox!.x + firstBox!.width / 2, firstBox!.y + firstBox!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(secondBox!.x + secondBox!.width / 2 + 10, secondBox!.y + secondBox!.height / 2, { steps: 12 });
+  await page.mouse.up();
+  await expect(presetRadios).toHaveText(["高画质 x265", "配置1"]);
+
+  // Switching presets switches subtitle mode and keeps with_sub / no_sub paths independent.
   await page.getByRole("radio", { name: "配置1", exact: true }).click();
+  await expect(page.getByLabel("启用字幕", { exact: true })).toBeChecked();
+  await expect(page.getByLabel("源视频目录", { exact: true })).toHaveValue("D:\\视频\\Source");
   await page.reload();
+  await expect(page.locator('.preset-strip [role="radio"]')).toHaveText(["高画质 x265", "配置1"]);
   await expect(page.getByLabel("源视频目录", { exact: true })).toHaveValue("D:\\视频\\Source");
   await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("setparams=color_primaries=bt709,ass='<sub>'");
   await expect(page.getByLabel("Pass 1 参数", { exact: true })).toHaveValue("-b:v 4M -f null NUL");
   await page.getByLabel("启用 2-Pass Mode", { exact: true }).uncheck();
   await expect(page.getByLabel("CRF / 单次参数", { exact: true })).toHaveValue("-c:v libx264 -crf 19");
 
+  await page.getByRole("radio", { name: "高画质 x265", exact: true }).click();
+  await expect(page.getByLabel("启用字幕", { exact: true })).not.toBeChecked();
+  await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("scale=1280:-2");
+
   // Delete renamed preset via right-click context menu.
   await page.getByRole("radio", { name: "高画质 x265", exact: true }).click({ button: "right" });
   await page.getByRole("menuitem", { name: "删除配置" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "删除配置" }).click();
   await expect(page.getByRole("radio", { name: "高画质 x265", exact: true })).toHaveCount(0);
-
-  // Subtitle modes stay independent.
-  await page.getByRole("radio", { name: "无字幕", exact: true }).click();
-  await expect(page.getByLabel("源视频目录", { exact: true })).toHaveValue("");
-  await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("");
-  await page.getByLabel("视频滤镜", { exact: true }).fill("scale=1280:-2");
-  await page.getByRole("radio", { name: "有字幕", exact: true }).click();
-  await expect(page.getByLabel("源视频目录", { exact: true })).toHaveValue("D:\\视频\\Source");
-  await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("setparams=color_primaries=bt709,ass='<sub>'");
-  await page.getByRole("radio", { name: "无字幕", exact: true }).click();
-  await expect(page.getByLabel("视频滤镜", { exact: true })).toHaveValue("scale=1280:-2");
 });
 
-test("legacy matrix in storage migrates non-empty entries and removes blank fields", async ({ page }) => {
+test("legacy matrix and split with_sub/no_sub presets merge with conflict prefixes", async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem("ffmuxify-preview", JSON.stringify({
       settings: {
@@ -156,8 +187,21 @@ test("legacy matrix in storage migrates non-empty entries and removes blank fiel
             CPU: { X264: { crf: "" } },
           },
         },
+        "拆分配置": {
+          has_subtitle_mode: false,
+          selected_preset_with_sub: "preset-1",
+          selected_preset_no_sub: "preset-1",
+          encode_presets_with_sub: [
+            { id: "preset-1", name: "配置1", crf: "-c:v libx264 -crf 19" },
+            { id: "preset-2", name: "仅字幕", crf: "-c:v libx264 -crf 21" },
+          ],
+          encode_presets_no_sub: [
+            { id: "preset-1", name: "配置1", crf: "-c:v libx265 -crf 18" },
+            { id: "preset-2", name: "仅无字幕", crf: "-c:v libx265 -crf 17" },
+          ],
+        },
       },
-      profile_order: ["旧配置"],
+      profile_order: ["旧配置", "拆分配置"],
       profile_groups: {},
       profile_group_order: [],
       config_dir: "Browser preview",
@@ -168,12 +212,27 @@ test("legacy matrix in storage migrates non-empty entries and removes blank fiel
   await expect(page.getByRole("radio", { name: "NVENC AV1", exact: true })).toHaveAttribute("data-state", "on");
   await expect(page.getByRole("radio", { name: "CPU X265", exact: true })).toHaveCount(0);
   await expect(page.getByLabel("CRF / 单次参数", { exact: true })).toHaveValue("-cq 22");
-  await page.getByRole("radio", { name: "无字幕", exact: true }).click();
-  await expect(page.getByRole("radio", { name: "配置1", exact: true })).toBeVisible();
+
+  // Switch to merged split profile: conflicting names get [有字幕] / [无字幕] and auto-toggle 启用字幕.
+  await page.getByRole("button", { name: "拆分配置", exact: true }).click();
+  await expect(page.locator('.preset-strip [role="radio"]')).toHaveText(["[有字幕]配置1", "仅字幕", "[无字幕]配置1", "仅无字幕"]);
+  await expect(page.getByRole("radio", { name: "[无字幕]配置1", exact: true })).toHaveAttribute("data-state", "on");
+  await expect(page.getByLabel("启用字幕", { exact: true })).not.toBeChecked();
+  await expect(page.getByLabel("CRF / 单次参数", { exact: true })).toHaveValue("-c:v libx265 -crf 18");
+  await expect(page.getByRole("button", { name: "添加任务", exact: true })).toBeVisible();
+
+  await page.getByRole("radio", { name: "[有字幕]配置1", exact: true }).click();
+  await expect(page.getByLabel("启用字幕", { exact: true })).toBeChecked();
+  await expect(page.getByLabel("CRF / 单次参数", { exact: true })).toHaveValue("-c:v libx264 -crf 19");
+  await expect(page.getByRole("button", { name: "简繁", exact: true })).toBeVisible();
+
   const persisted = await page.evaluate(() => JSON.parse(localStorage.getItem("ffmuxify-preview") || "{}"));
   expect(persisted.profiles["旧配置"].param_matrix_with_sub).toBeUndefined();
-  expect(persisted.profiles["旧配置"].selected_hw_with_sub).toBeUndefined();
-  expect(persisted.profiles["旧配置"].encode_presets_with_sub).toHaveLength(2);
+  expect(persisted.profiles["旧配置"].encode_presets_with_sub).toBeUndefined();
+  expect(persisted.profiles["旧配置"].encode_presets).toHaveLength(2);
+  expect(persisted.profiles["拆分配置"].encode_presets_with_sub).toBeUndefined();
+  expect(persisted.profiles["拆分配置"].encode_presets_no_sub).toBeUndefined();
+  expect(persisted.profiles["拆分配置"].encode_presets).toHaveLength(4);
   expect(persisted.settings.default_params_matrix).toBeUndefined();
   expect(persisted.settings.default_encode_presets).toHaveLength(1);
   expect(persisted.settings.default_encode_presets[0].name).toBe("CPU X264");
@@ -193,6 +252,7 @@ test("default presets in settings populate new profiles and respect draft cancel
   await page.getByRole("dialog").getByRole("button", { name: "新建参数配置", exact: true }).click();
   await page.getByRole("textbox", { name: "参数配置名称" }).fill("备用预设");
   await page.keyboard.press("Enter");
+  await expect(page.getByRole("dialog", { name: "全局设置" }).getByRole("radio", { name: "备用预设", exact: true })).toHaveAttribute("data-state", "on");
   await page.getByRole("dialog", { name: "全局设置" }).getByLabel("CRF / 单次参数", { exact: true }).fill("-c:v libx265 -crf 20");
   await page.getByRole("dialog", { name: "全局设置" }).getByRole("button", { name: "确定", exact: true }).click();
   await page.getByRole("button", { name: "新建配置" }).click();
@@ -224,8 +284,8 @@ test("VapourSynth toggle, dialog, inline script, and multiple FFmpeg paths work 
   const passBox = await page.getByLabel("启用 2-Pass Mode", { exact: true }).boundingBox();
   expect(vsBox!.x).toBeLessThan(passBox!.x);
 
-  // Enable VS in "无字幕" mode only; "有字幕" stays disabled and separate presets stay independent.
-  await page.getByRole("radio", { name: "无字幕", exact: true }).click();
+  // Enable VS on a no-sub preset; separate presets stay independent.
+  await page.getByLabel("启用字幕", { exact: true }).uncheck();
   await page.getByLabel("启用 VapourSynth", { exact: true }).check();
   await page.getByLabel("VPY 脚本", { exact: true }).fill("E:\\anime\\ichijyoma_light.vpy");
   await page.getByRole("combobox", { name: "VapourSynth FFmpeg", exact: true }).click();
@@ -249,17 +309,16 @@ test("VapourSynth toggle, dialog, inline script, and multiple FFmpeg paths work 
   await page.getByRole("button", { name: "添加任务", exact: true }).click();
   await expect(page.locator(".queue-item").last()).toContainText("[VS]");
 
-  // New preset starts with VS disabled; "有字幕" stays disabled.
+  // New preset starts with VS disabled and 启用字幕 checked.
   await page.getByRole("button", { name: "新建参数配置", exact: true }).click();
   await page.keyboard.press("Enter");
-  await expect(page.getByLabel("启用 VapourSynth", { exact: true })).not.toBeChecked();
-  await page.getByRole("radio", { name: "有字幕", exact: true }).click();
+  await expect(page.getByLabel("启用字幕", { exact: true })).toBeChecked();
   await expect(page.getByLabel("启用 VapourSynth", { exact: true })).not.toBeChecked();
 
   // Switch back and reload to confirm persistence.
-  await page.getByRole("radio", { name: "无字幕", exact: true }).click();
   await page.getByRole("radio", { name: "配置1", exact: true }).click();
   await page.reload();
+  await expect(page.getByLabel("启用字幕", { exact: true })).not.toBeChecked();
   await expect(page.getByLabel("启用 VapourSynth", { exact: true })).toBeChecked();
   await expect(page.getByText("内联脚本（2 行）")).toBeVisible();
 
@@ -283,8 +342,24 @@ test("profile dialog supports outside close, validation, enter and context actio
   await expect(page.getByRole("alert")).toHaveText("该配置名称已存在");
   await page.getByRole("textbox", { name: "配置名称" }).fill("新的配置");
   await page.keyboard.press("Enter");
+  await expect(page.getByRole("button", { name: "新的配置", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await page.getByLabel("源视频目录", { exact: true }).fill("D:\\CopiedDir");
   await page.getByRole("button", { name: "新的配置", exact: true }).click({ button: "right" });
   await expect(page.getByRole("menuitem", { name: "重命名" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "复制配置" })).toBeVisible();
+  await page.getByRole("menuitem", { name: "复制配置" }).click();
+  await expect(page.getByRole("button", { name: "新的配置_复制", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByLabel("源视频目录", { exact: true })).toHaveValue("D:\\CopiedDir");
+  await page.getByRole("button", { name: "新的配置", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "复制配置" }).click();
+  await expect(page.getByRole("button", { name: "新的配置_复制2", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "新的配置_复制2", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除配置" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除配置" }).click();
+  await page.getByRole("button", { name: "新的配置_复制", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除配置" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除配置" }).click();
+  await page.getByRole("button", { name: "新的配置", exact: true }).click({ button: "right" });
   await page.getByRole("menuitem", { name: "重命名" }).click();
   await page.getByRole("textbox", { name: "配置名称" }).fill("重命名后");
   await page.keyboard.press("Enter");
@@ -422,7 +497,7 @@ test("settings cancel and outside click discard drafts, apply saves", async ({ p
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
-test("keep only AV checks and disables removals; suffix is opt in", async ({ page }) => {
+test("keep only AV checks and disables removals, unchecks them on uncheck; suffix is opt in", async ({ page }) => {
   await loaded(page);
   await page.getByRole("radio", { name: "封装", exact: true }).click();
   await page.getByLabel("仅保留音视频", { exact: true }).check();
@@ -434,8 +509,10 @@ test("keep only AV checks and disables removals; suffix is opt in", async ({ pag
   await page.reload();
   await expect(page.getByRole("checkbox", { name: "字幕", exact: true })).toBeDisabled();
   await page.getByLabel("仅保留音视频", { exact: true }).uncheck();
-  await expect(page.getByRole("checkbox", { name: "字幕", exact: true })).toBeEnabled();
-  await expect(page.getByRole("checkbox", { name: "字幕", exact: true })).toBeChecked();
+  for (const label of ["字幕", "字体", "章节"]) {
+    await expect(page.getByRole("checkbox", { name: label, exact: true })).toBeEnabled();
+    await expect(page.getByRole("checkbox", { name: label, exact: true })).not.toBeChecked();
+  }
   await expect(page.getByLabel("混流后缀", { exact: true })).toBeDisabled();
   await page.locator('[aria-label="混流"]').getByRole("button", { name: "加入队列" }).click();
   await expect(page.locator(".queue-item").last()).not.toContainText("[V2]");
@@ -444,21 +521,63 @@ test("keep only AV checks and disables removals; suffix is opt in", async ({ pag
   await expect(page.locator(".queue-item").last()).toContainText("[V2]");
 });
 
-test("batch modes update the right episode and queues stay separate", async ({ page }) => {
+test("batch dialogs adapt buttons to subtitle mode and mux sections have batch buttons", async ({ page }) => {
   await loaded(page);
   await page.getByRole("button", { name: "批量多集" }).click();
   await page.mouse.click(10, 10);
   await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // With subtitles enabled: only 简体 / 繁体 / 简繁 are shown (no 无字幕).
   await page.getByRole("button", { name: "批量多集" }).click();
-  await page.getByLabel("起始集数").fill("03");
-  await page.getByLabel("结束集数").fill("01");
-  await page.getByRole("dialog").getByRole("button", { name: "无字幕", exact: true }).click();
+  const subBatch = page.getByRole("dialog");
+  await expect(subBatch.getByRole("button", { name: "简体", exact: true })).toBeVisible();
+  await expect(subBatch.getByRole("button", { name: "繁体", exact: true })).toBeVisible();
+  await expect(subBatch.getByRole("button", { name: "简繁", exact: true })).toBeVisible();
+  await expect(subBatch.getByRole("button", { name: "无字幕", exact: true })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  // With subtitles disabled: only 添加任务 (and 取消) is shown, no 简体/繁体/简繁/无字幕.
+  await page.getByLabel("启用字幕", { exact: true }).uncheck();
+  await page.getByRole("button", { name: "批量多集" }).click();
+  const noSubBatch = page.getByRole("dialog");
+  await expect(noSubBatch.getByRole("button", { name: "简体", exact: true })).toHaveCount(0);
+  await expect(noSubBatch.getByRole("button", { name: "繁体", exact: true })).toHaveCount(0);
+  await expect(noSubBatch.getByRole("button", { name: "简繁", exact: true })).toHaveCount(0);
+  await expect(noSubBatch.getByRole("button", { name: "无字幕", exact: true })).toHaveCount(0);
+  await noSubBatch.getByLabel("起始集数").fill("03");
+  await noSubBatch.getByLabel("结束集数").fill("01");
+  await noSubBatch.getByRole("button", { name: "添加任务", exact: true }).click();
   await expect(page.locator(".queue-item")).toHaveCount(3);
-  await expect(page.getByLabel("集数", { exact: true })).toHaveValue("01");
-  await page.getByRole("radio", { name: "无字幕", exact: true }).click();
   await expect(page.getByLabel("集数", { exact: true })).toHaveValue("04");
+  await page.getByLabel("启用字幕", { exact: true }).check();
+  await expect(page.getByLabel("集数", { exact: true })).toHaveValue("01");
+
+  // Mux workspace: each section has 批量多集 to the left of 加入队列.
   await page.getByRole("radio", { name: "封装", exact: true }).click();
   await expect(page.locator(".queue-item")).toHaveCount(0);
+  for (const section of ["提取轨道", "字体子集化", "混流"]) {
+    const card = page.getByLabel(section, { exact: true });
+    const batchBox = await card.getByRole("button", { name: "批量多集", exact: true }).boundingBox();
+    const addBox = await card.getByRole("button", { name: "加入队列", exact: true }).boundingBox();
+    expect(batchBox!.x).toBeLessThan(addBox!.x);
+  }
+  await page.getByLabel("提取轨道", { exact: true }).getByRole("button", { name: "批量多集", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "批量添加提取任务" }).getByLabel("后缀（可选）")).toHaveCount(0);
+  await page.getByLabel("起始集数").fill("01");
+  await page.getByLabel("结束集数").fill("02");
+  await page.getByRole("dialog").getByRole("button", { name: "加入队列", exact: true }).click();
+  await expect(page.locator(".queue-item")).toHaveCount(2);
+  await expect(page.locator(".queue-item").first()).toContainText("[提取] EP01");
+
+  await page.getByLabel("混流", { exact: true }).getByRole("button", { name: "批量多集", exact: true }).click();
+  const muxBatch = page.getByRole("dialog", { name: "批量添加混流任务" });
+  await muxBatch.getByLabel("起始集数").fill("05");
+  await muxBatch.getByLabel("结束集数").fill("06");
+  await muxBatch.getByLabel("后缀（可选）").fill("[V2]");
+  await muxBatch.getByRole("button", { name: "加入队列", exact: true }).click();
+  await expect(page.locator(".queue-item")).toHaveCount(4);
+  await expect(page.locator(".queue-item").last()).toContainText("[混流] EP06 [V2]");
+
   await page.getByRole("radio", { name: "压制", exact: true }).click();
   await expect(page.locator(".queue-item")).toHaveCount(3);
   await page.locator(".queue-item").first().click({ button: "right" });
@@ -624,10 +743,11 @@ test("only editable text and logs can be selected; default context menu is preve
 
 test("queue supports pointer reordering, keyboard reordering and drag cancellation", async ({ page }) => {
   await loaded(page);
+  await page.getByLabel("启用字幕", { exact: true }).uncheck();
   await page.getByRole("button", { name: "批量多集" }).click();
   await page.getByLabel("起始集数").fill("01");
   await page.getByLabel("结束集数").fill("03");
-  await page.getByRole("dialog").getByRole("button", { name: "无字幕", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "添加任务", exact: true }).click();
   const rows = page.locator(".queue-item");
   await expect(rows).toHaveCount(3);
   const from = await rows.first().boundingBox(), to = await rows.last().boundingBox();
@@ -678,8 +798,113 @@ test("text fields have working edit menus and undo preserves controlled state", 
   await page.reload();
   await expect(input).toHaveValue("test parameterstest parameters");
   await page.getByLabel("压制日志", { exact: true }).click({ button: "right" });
-  await expect(page.getByRole("menuitem", { name: /粘贴/ })).toHaveAttribute("data-disabled", "");
   await expect(page.getByRole("menuitem", { name: "清空日志" })).toBeVisible();
+});
+
+test("per-task logs expand while running, collapse on completion, and massive subset logs open context menu without freezing", async ({ page }, info) => {
+  const settings = defaultSettings();
+  await page.addInitScript(initial => {
+    const callbacks = new Map<number, (event: { payload: unknown }) => void>();
+    const listeners = new Map<string, number[]>();
+    const calls: { run: { id: string; type: string }[] } = { run: [] };
+    let callbackId = 0;
+    Object.assign(window, {
+      __mockLogs: {
+        calls,
+        emit: (event: string, payload: unknown) => {
+          for (const id of listeners.get(event) ?? []) callbacks.get(id)?.({ payload });
+        },
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener: (event: string, eventId: number) => {
+          listeners.set(event, (listeners.get(event) ?? []).filter(id => id !== eventId));
+        },
+      },
+      __TAURI_INTERNALS__: {
+        transformCallback: (callback: (event: { payload: unknown }) => void) => {
+          const id = ++callbackId;
+          callbacks.set(id, callback);
+          return id;
+        },
+        invoke: async (command: string, args: { event?: string; handler?: number; task?: { id: string; type: string } } = {}) => {
+          if (command === "load_state") return initial;
+          if (command === "plugin:event|listen") {
+            listeners.set(args.event!, [...(listeners.get(args.event!) ?? []), args.handler!]);
+            return args.handler;
+          }
+          if (command === "run_task") {
+            calls.run.push({ id: args.task!.id, type: args.task!.type });
+            return args.task!.id;
+          }
+          return undefined;
+        },
+      },
+    });
+  }, { settings, profiles: { "示例配置": newProfile() }, config_dir: "Test" });
+
+  type MockLogs = { calls: { run: { id: string; type: string }[] }; emit: (event: string, payload: unknown) => void };
+  const logMock = () => page.evaluate(() => (window as typeof window & { __mockLogs: MockLogs }).__mockLogs.calls);
+
+  await loaded(page);
+  await page.getByRole("button", { name: "简繁", exact: true }).click();
+  await page.getByRole("button", { name: "开始压制", exact: true }).click();
+  await expect.poll(async () => (await logMock()).run.length).toBe(1);
+  const firstId = (await logMock()).run[0].id;
+
+  // Running task log is expanded automatically and streams output.
+  const encodeLog = page.getByLabel("压制日志", { exact: true });
+  const firstHeader = encodeLog.locator(".task-log-header").first();
+  await expect(firstHeader).toHaveAttribute("aria-expanded", "true");
+  await page.evaluate(id => {
+    const mock = (window as typeof window & { __mockLogs: MockLogs }).__mockLogs;
+    mock.emit("task-output", { id, line: "Working Directory: D:\\anime" });
+    mock.emit("task-output", { id, line: "Executing: ffmpeg -y -i input.mkv output.mp4" });
+  }, firstId);
+  await expect(encodeLog.locator(".task-log-body").first()).toContainText("Executing: ffmpeg");
+
+  // Completing task automatically collapses its log and starts task 2 expanded.
+  await page.evaluate(id => {
+    (window as typeof window & { __mockLogs: MockLogs }).__mockLogs.emit("task-finished", { id, success: true, stopped: false, duration: "12s" });
+  }, firstId);
+  await expect(firstHeader).toHaveAttribute("aria-expanded", "false");
+  await expect(firstHeader).toContainText("完成 12s");
+  await expect.poll(async () => (await logMock()).run.length).toBe(2);
+  const secondHeader = encodeLog.locator(".task-log-header").nth(1);
+  await expect(secondHeader).toHaveAttribute("aria-expanded", "true");
+  await page.screenshot({ path: info.outputPath("encode-task-logs.png"), animations: "disabled" });
+
+  // Clicking collapsed task header expands it and shows its stored lines.
+  await firstHeader.click();
+  await expect(firstHeader).toHaveAttribute("aria-expanded", "true");
+  await expect(encodeLog.locator(".task-log-body").first()).toContainText("完成，用时 12s");
+  await firstHeader.click();
+  await expect(firstHeader).toHaveAttribute("aria-expanded", "false");
+
+  // Stress test subset log with 5,000 lines and verify right-click context menu responds quickly without freezing.
+  await page.getByRole("radio", { name: "封装", exact: true }).click();
+  await page.getByLabel("字体子集化", { exact: true }).getByRole("button", { name: "开始", exact: true }).click();
+  await expect.poll(async () => (await logMock()).run.length).toBe(3);
+  const subsetId = (await logMock()).run[2].id;
+  await page.evaluate(id => {
+    const mock = (window as typeof window & { __mockLogs: MockLogs }).__mockLogs;
+    for (let i = 1; i <= 5000; i++) {
+      mock.emit("task-output", { id, line: `[Subset] Glyph ${i}: 方正兰亭黑_GBK -> subset_${String(i).padStart(4, "0")}.ttf` });
+    }
+  }, subsetId);
+
+  const subsetLog = page.getByLabel("子集日志", { exact: true });
+  await expect(subsetLog.locator(".task-log-header").first()).toContainText("5000 行");
+  const startMs = Date.now();
+  await subsetLog.locator(".task-log-body").first().click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "复制任务日志" })).toBeVisible();
+  expect(Date.now() - startMs).toBeLessThan(1500);
+  await page.keyboard.press("Escape");
+  await page.screenshot({ path: info.outputPath("mux-task-logs.png"), animations: "disabled" });
+
+  await page.evaluate(id => {
+    (window as typeof window & { __mockLogs: MockLogs }).__mockLogs.emit("task-finished", { id, success: true, stopped: false, duration: "4s" });
+  }, subsetId);
+  await expect(subsetLog.locator(".task-log-header").first()).toHaveAttribute("aria-expanded", "false");
 });
 
 test("parameter heights can be resized and persist immediately", async ({ page }) => {

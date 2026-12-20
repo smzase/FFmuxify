@@ -1,5 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
-import { Check as CheckIcon, ChevronsUpDown, FileCode2, FolderOpen, Pencil, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Check as CheckIcon, ChevronsUpDown, Copy, FileCode2, FolderOpen, Pencil, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
+import { DndContext, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent, type DragStartEvent } from "@dnd-kit/core";
+import { SortableContext, arrayMove, horizontalListSortingStrategy, useSortable } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Textarea } from "./ui/textarea";
@@ -65,16 +68,71 @@ export function Segmented({ items, value, onChange, label }: { items: readonly s
   </ToggleGroup>;
 }
 
-export function PresetBar({ presets, value, onChange, onAdd, onRename, onDelete, label = "压制参数配置" }: {
+function SortablePresetItem({
+  preset,
+  canDelete,
+  isAnyDragging,
+  onRename,
+  onDuplicate,
+  onDelete,
+}: {
+  preset: EncodePreset;
+  canDelete: boolean;
+  isAnyDragging: boolean;
+  onRename: () => void;
+  onDuplicate: () => void;
+  onDelete: () => void;
+}) {
+  const { listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: preset.id,
+    transition: { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+  });
+  const horizontal = transform ? { ...transform, y: 0, scaleX: 1, scaleY: 1 } : null;
+  return <div
+    ref={setNodeRef}
+    className={"preset-sortable" + (isDragging ? " dragging" : "")}
+    style={{ transform: CSS.Translate.toString(horizontal), transition }}
+    {...listeners}
+  >
+    <ContextMenu>
+      <ContextMenuTrigger className="preset-item-trigger">
+        <ToggleGroupItem value={preset.id} title={isAnyDragging ? undefined : preset.name}>{preset.name}</ToggleGroupItem>
+      </ContextMenuTrigger>
+      <ContextMenuContent>
+        <ContextMenuItem onSelect={onRename}><Pencil size={14} />重命名</ContextMenuItem>
+        <ContextMenuItem onSelect={onDuplicate}><Copy size={14} />复制配置</ContextMenuItem>
+        <ContextMenuItem className="danger" disabled={!canDelete} onSelect={onDelete}><Trash2 size={14} />删除配置</ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
+  </div>;
+}
+
+export function PresetBar({ presets, value, onChange, onAdd, onRename, onDuplicate, onDelete, onReorder, label = "压制参数配置" }: {
   presets: readonly EncodePreset[];
   value: string;
   onChange: (id: string) => void;
   onAdd: () => void;
   onRename: (preset: EncodePreset) => void;
+  onDuplicate: (preset: EncodePreset) => void;
   onDelete: (preset: EncodePreset) => void;
+  onReorder?: (next: EncodePreset[]) => void;
   label?: string;
 }) {
-  const { rootRef, indicator, animated } = useSegmentedIndicator(`${value}\0${presets.map(preset => `${preset.id}:${preset.name}`).join("\0")}`);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
+  const { rootRef, indicator, animated } = useSegmentedIndicator(
+    `${value}\0${draggingId === null ? "idle" : "drag"}\0${presets.map(preset => `${preset.id}:${preset.name}`).join("\0")}`,
+  );
+  const onDragStart = ({ active }: DragStartEvent) => setDraggingId(String(active.id));
+  const onDragCancel = () => setDraggingId(null);
+  const onDragEnd = ({ active, over }: DragEndEvent) => {
+    setDraggingId(null);
+    if (!over || active.id === over.id || !onReorder) return;
+    const from = presets.findIndex(item => item.id === String(active.id));
+    const to = presets.findIndex(item => item.id === String(over.id));
+    if (from < 0 || to < 0 || from === to) return;
+    onReorder(arrayMove([...presets], from, to));
+  };
   return <div className="preset-bar">
     <div className="preset-strip" onWheel={event => {
       const node = event.currentTarget;
@@ -82,18 +140,22 @@ export function PresetBar({ presets, value, onChange, onAdd, onRename, onDelete,
       event.preventDefault();
       node.scrollLeft += event.deltaY;
     }}>
-      <ToggleGroup ref={rootRef} className={"segmented" + (indicator.ready ? " segmented-ready" : "") + (animated ? " segmented-animated" : "")} type="single" value={value} onValueChange={next => { if (next) onChange(next); }} aria-label={label}>
-        {indicator.ready && <span className="segmented-indicator" aria-hidden="true" style={{ transform: `translate3d(${indicator.left}px, ${indicator.top}px, 0)`, width: `${indicator.width}px`, height: `${indicator.height}px` }} />}
-        {presets.map(preset => <ContextMenu key={preset.id}>
-          <ContextMenuTrigger className="preset-item-trigger">
-            <ToggleGroupItem value={preset.id} title={preset.name}>{preset.name}</ToggleGroupItem>
-          </ContextMenuTrigger>
-          <ContextMenuContent>
-            <ContextMenuItem onSelect={() => onRename(preset)}><Pencil size={14} />重命名</ContextMenuItem>
-            <ContextMenuItem className="danger" disabled={presets.length <= 1} onSelect={() => onDelete(preset)}><Trash2 size={14} />删除配置</ContextMenuItem>
-          </ContextMenuContent>
-        </ContextMenu>)}
-      </ToggleGroup>
+      <DndContext sensors={sensors} collisionDetection={closestCenter} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={onDragCancel}>
+        <SortableContext items={presets.map(preset => preset.id)} strategy={horizontalListSortingStrategy}>
+          <ToggleGroup ref={rootRef} className={"segmented" + (indicator.ready ? " segmented-ready" : "") + (animated ? " segmented-animated" : "") + (draggingId !== null ? " is-dragging" : "")} type="single" value={value} onValueChange={next => { if (next) onChange(next); }} aria-label={label}>
+            {indicator.ready && <span className="segmented-indicator" aria-hidden="true" style={{ transform: `translate3d(${indicator.left}px, ${indicator.top}px, 0)`, width: `${indicator.width}px`, height: `${indicator.height}px` }} />}
+            {presets.map(preset => <SortablePresetItem
+              key={preset.id}
+              preset={preset}
+              canDelete={presets.length > 1}
+              isAnyDragging={draggingId !== null}
+              onRename={() => onRename(preset)}
+              onDuplicate={() => onDuplicate(preset)}
+              onDelete={() => onDelete(preset)}
+            />)}
+          </ToggleGroup>
+        </SortableContext>
+      </DndContext>
     </div>
     <Button type="button" variant="outline" size="icon" className="preset-add-btn" aria-label="新建参数配置" title="新建参数配置" onClick={onAdd}>
       <Plus size={15} />
